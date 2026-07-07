@@ -1,0 +1,8 @@
+[package]
+name = "sema-log"
+version = "0.1.0"
+description = "Leveled, structured logging with pluggable appenders"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

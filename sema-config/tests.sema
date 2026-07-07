@@ -1,0 +1,342 @@
+;; Tests for sema-config — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; All tests are offline: fixtures are written to the current directory and
+;; deleted afterwards; env vars are set via sys/set-env. Tests that rely on
+;; SEMA_PROFILE being unset run before profile-via-env sets it (test/run!
+;; executes in listed order).
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Fixture helper: write content to path, call f with the path, delete the
+;; file, return f's result.
+(define (with-file path content f)
+  (file/write path content)
+  (let ((result (f path)))
+    (file/delete path)
+    result))
+
+(define (error-message-of thunk)
+  (try
+    (begin (thunk) nil)
+    (catch e (get e :message))))
+
+;; --- config/read: extension dispatch -----------------------------------------
+
+(define (read-toml-file)
+  (with-file "./.sc-test.toml" "[db]\nhost = \"toml-host\"\nport = 5432\n"
+    (fn (path)
+      (test/assert-equal {:db {:host "toml-host" :port 5432}} (config/read path)))))
+
+(define (read-json-file)
+  (with-file "./.sc-test.json" "{\"db\": {\"host\": \"json-host\"}, \"debug\": true}"
+    (fn (path)
+      (test/assert-equal {:db {:host "json-host"} :debug #t} (config/read path)))))
+
+(define (read-sema-file)
+  (with-file "./.sc-test.sema" "{:db {:host \"sema-host\"} :tags [:a :b]}"
+    (fn (path)
+      (test/assert-equal {:db {:host "sema-host"} :tags [:a :b]} (config/read path)))))
+
+(define (read-sema-non-map-throws)
+  (with-file "./.sc-test.sema" "(1 2 3)"
+    (fn (path)
+      (test/assert-throws (fn () (config/read path))))))
+
+(define (read-unknown-extension-throws)
+  (with-file "./.sc-test.yaml" "a: 1\n"
+    (fn (path)
+      (test/assert-contains (error-message-of (fn () (config/read path)))
+                            "unsupported extension"))))
+
+(define (read-missing-file-throws)
+  (test/assert-contains (error-message-of (fn () (config/read "./.sc-no-such.toml")))
+                        "file not found"))
+
+(define (read-missing-optional-returns-empty)
+  (test/assert-equal {} (config/read "./.sc-no-such.toml" {:optional #t})))
+
+;; --- config/load: deep merge --------------------------------------------------
+
+(define (load-deep-merge-later-wins)
+  (test/assert-equal
+    {:db {:host "b" :port 5432 :name "app"} :debug #t}
+    (config/load (list {:db {:host "a" :port 5432} :debug #t}
+                       {:db {:host "b" :name "app"}}))))
+
+(define (load-merges-files-and-maps)
+  (with-file "./.sc-test.toml" "[db]\nhost = \"from-file\"\nport = 5432\n"
+    (fn (path)
+      (test/assert-equal
+        {:db {:host "from-map" :port 5432}}
+        (config/load (list path {:db {:host "from-map"}}))))))
+
+(define (load-accepts-single-map)
+  (test/assert-equal {:a 1} (config/load {:a 1})))
+
+(define (load-accepts-single-path)
+  (with-file "./.sc-test.json" "{\"a\": 1}"
+    (fn (path)
+      (test/assert-equal {:a 1} (config/load path)))))
+
+;; --- expansion: ${VAR} string interpolation ------------------------------------
+
+(define (interp-substitutes-env-var)
+  (sys/set-env "SC_HOST" "db.internal")
+  (test/assert-equal {:url "http://db.internal/x"}
+    (config/load {:url "http://${SC_HOST}/x"})))
+
+(define (interp-uses-default-when-missing)
+  (test/assert-equal {:url "http://localhost:3000"}
+    (config/load {:url "http://${SC_MISSING_HOST:localhost}:3000"})))
+
+(define (interp-env-wins-over-default)
+  (sys/set-env "SC_HOST2" "real")
+  (test/assert-equal {:url "real"} (config/load {:url "${SC_HOST2:fallback}"})))
+
+(define (interp-multiple-vars-in-one-string)
+  (sys/set-env "SC_A" "1")
+  (sys/set-env "SC_B" "2")
+  (test/assert-equal {:v "1-2"} (config/load {:v "${SC_A}-${SC_B}"})))
+
+(define (interp-missing-without-default-throws)
+  (let ((msg (error-message-of
+               (fn () (config/load {:outer {:url "${SC_MISSING_VAR}"}})))))
+    (test/assert-contains msg "SC_MISSING_VAR")
+    (test/assert-contains msg "outer.url")))
+
+;; --- expansion: :%env directive -------------------------------------------------
+
+(define (env-directive-reads-var)
+  (sys/set-env "SC_NAME" "app")
+  (test/assert-equal {:name "app"} (config/load {:name {:%env "SC_NAME"}})))
+
+(define (env-directive-as-int)
+  (sys/set-env "SC_PORT" "8080")
+  (test/assert-equal {:port 8080} (config/load {:port {:%env "SC_PORT" :as :int}})))
+
+(define (env-directive-as-float)
+  (sys/set-env "SC_RATIO" "0.5")
+  (test/assert-equal {:ratio 0.5} (config/load {:ratio {:%env "SC_RATIO" :as :float}})))
+
+(define (env-directive-as-bool)
+  (sys/set-env "SC_FLAG_T" "true")
+  (sys/set-env "SC_FLAG_1" "1")
+  (sys/set-env "SC_FLAG_F" "false")
+  (sys/set-env "SC_FLAG_0" "0")
+  (test/assert-equal {:a #t :b #t :c #f :d #f}
+    (config/load {:a {:%env "SC_FLAG_T" :as :bool}
+                  :b {:%env "SC_FLAG_1" :as :bool}
+                  :c {:%env "SC_FLAG_F" :as :bool}
+                  :d {:%env "SC_FLAG_0" :as :bool}})))
+
+(define (env-directive-bad-coercion-throws)
+  (sys/set-env "SC_NOT_INT" "abc")
+  (test/assert-contains
+    (error-message-of (fn () (config/load {:n {:%env "SC_NOT_INT" :as :int}})))
+    "SC_NOT_INT"))
+
+(define (env-directive-default-when-missing)
+  (test/assert-equal {:port 3000}
+    (config/load {:port {:%env "SC_MISSING_PORT" :default 3000 :as :int}})))
+
+(define (env-directive-missing-without-default-throws)
+  (let ((msg (error-message-of
+               (fn () (config/load {:db {:port {:%env "SC_MISSING_PORT"}}})))))
+    (test/assert-contains msg "SC_MISSING_PORT")
+    (test/assert-contains msg "db.port")))
+
+;; --- expansion: :%ref ----------------------------------------------------------
+
+(define (ref-resolves-path)
+  (test/assert-equal {:db {:host "h"} :alias "h"}
+    (config/load {:db {:host "h"} :alias {:%ref [:db :host]}})))
+
+(define (ref-resolves-after-merge)
+  ;; The ref sees the merged value, not the first layer's.
+  (test/assert-equal "overridden"
+    (config/get (config/load (list {:db {:host "base"} :alias {:%ref [:db :host]}}
+                                   {:db {:host "overridden"}}))
+                :alias)))
+
+(define (ref-to-ref-resolves)
+  (test/assert-equal {:a "x" :b "x" :c "x"}
+    (config/load {:a "x" :b {:%ref [:a]} :c {:%ref [:b]}})))
+
+(define (ref-target-is-expanded)
+  (sys/set-env "SC_REFVAR" "expanded")
+  (test/assert-equal "expanded"
+    (config/get (config/load {:src "${SC_REFVAR}" :dst {:%ref [:src]}}) :dst)))
+
+(define (ref-missing-path-throws)
+  (test/assert-contains
+    (error-message-of (fn () (config/load {:a {:%ref [:no :such]}})))
+    "no.such"))
+
+(define (ref-cycle-throws)
+  (test/assert-contains
+    (error-message-of (fn () (config/load {:a {:%ref [:b]} :b {:%ref [:a]}})))
+    "cycle"))
+
+;; --- expansion: :%or -----------------------------------------------------------
+
+(define (or-picks-first-non-nil)
+  (test/assert-equal {:v "second"}
+    (config/load {:v {:%or [{:%env "SC_MISSING_VAR" :default nil} "second" "third"]}})))
+
+(define (or-all-nil-returns-nil)
+  (test/assert-equal {:v nil}
+    (config/load {:v {:%or [{:%env "SC_MISSING_VAR" :default nil}]}})))
+
+(define (or-expands-alternatives)
+  (test/assert-equal {:db {:host "h"} :v "h"}
+    (config/load {:db {:host "h"} :v {:%or [{:%ref [:db :host]}]}})))
+
+;; --- profiles -------------------------------------------------------------------
+
+(define profiled-config
+  {:db {:host "localhost"
+        :%profiles {:dev  {:host "dev-host"}
+                    :prod {:host "prod-host" :pool 10}}}})
+
+(define (profile-selected-via-opts)
+  (test/assert-equal {:db {:host "prod-host" :pool 10}}
+    (config/load profiled-config {:profile :prod})))
+
+(define (profile-merges-over-parent-level)
+  ;; Keys not overridden by the profile survive from the parent level.
+  (test/assert-equal {:db {:host "dev-host" :port 5432}}
+    (config/load {:db {:host "l" :port 5432 :%profiles {:dev {:host "dev-host"}}}}
+                 {:profile :dev})))
+
+(define (profile-absent-removes-sections)
+  ;; No profile selected: :%profiles sections are dropped, parent values stay.
+  (test/assert-equal {:db {:host "localhost"}} (config/load profiled-config)))
+
+(define (profile-unknown-keeps-parent)
+  (test/assert-equal {:db {:host "localhost"}}
+    (config/load profiled-config {:profile :staging})))
+
+(define (profile-accepts-string)
+  (test/assert-equal {:db {:host "dev-host"}}
+    (config/load profiled-config {:profile "dev"})))
+
+;; Sets SEMA_PROFILE for the rest of the process — keep after the
+;; no-profile tests above.
+(define (profile-selected-via-env)
+  (sys/set-env "SEMA_PROFILE" "dev")
+  (test/assert-equal {:db {:host "dev-host"}} (config/load profiled-config)))
+
+(define (profile-applies-per-source-before-merge)
+  ;; A base source's profile section never clobbers a later source's
+  ;; override; profile keys the later source doesn't touch still merge in.
+  (test/assert-equal {:db {:host "later-wins" :pool 10}}
+    (config/load (list profiled-config {:db {:host "later-wins"}})
+                 {:profile :prod})))
+
+(define (profile-opts-beat-env)
+  (sys/set-env "SEMA_PROFILE" "dev")
+  (test/assert-equal {:db {:host "prod-host" :pool 10}}
+    (config/load profiled-config {:profile :prod})))
+
+;; --- config/env-overrides -------------------------------------------------------
+
+(define (env-overrides-nests-on-double-underscore)
+  (sys/set-env "SCAPP_DB__HOST" "envhost")
+  (sys/set-env "SCAPP_DB__POOL_SIZE" "5")
+  (test/assert-equal {:db {:host "envhost" :pool-size "5"}}
+    (config/env-overrides "SCAPP_")))
+
+(define (env-overrides-kebab-cases-segments)
+  (sys/set-env "SCAPP2_MAX_RETRIES" "3")
+  (test/assert-equal {:max-retries "3"} (config/env-overrides "SCAPP2_")))
+
+(define (env-overrides-values-stay-strings)
+  (sys/set-env "SCAPP3_PORT" "8080")
+  (test/assert-equal {:port "8080"} (config/env-overrides "SCAPP3_")))
+
+(define (env-overrides-ignores-other-vars)
+  (test/assert-equal {} (config/env-overrides "SC_NO_SUCH_PREFIX_")))
+
+(define (env-overrides-compose-with-load)
+  (sys/set-env "SCAPP4_DB__HOST" "from-env")
+  (test/assert-equal {:db {:host "from-env" :port 5432}}
+    (config/load (list {:db {:host "file-host" :port 5432}}
+                       (config/env-overrides "SCAPP4_")))))
+
+;; --- config/get / config/get-in --------------------------------------------------
+
+(define (get-returns-value-and-default)
+  (test/assert-equal 1 (config/get {:a 1} :a))
+  (test/assert-equal "d" (config/get {:a 1} :b "d"))
+  (test/assert-equal nil (config/get {:a 1} :b)))
+
+(define (get-in-returns-nested-and-default)
+  (test/assert-equal 42 (config/get-in {:a {:b 42}} [:a :b]))
+  (test/assert-equal "d" (config/get-in {:a {:b 42}} [:a :z] "d"))
+  (test/assert-equal nil (config/get-in {:a {:b 42}} [:z])))
+
+;; --- config/require! --------------------------------------------------------------
+
+(define (require-passes-and-returns-cfg)
+  (let ((cfg {:db {:host "h"} :port 1}))
+    (test/assert-equal cfg (config/require! cfg (list [:db :host] [:port])))))
+
+(define (require-lists-all-missing-paths)
+  (let ((msg (error-message-of
+               (fn () (config/require! {:db {:host "h"}}
+                                       (list [:db :host] [:db :user] [:port]))))))
+    (test/assert-contains msg "db.user")
+    (test/assert-contains msg "port")))
+
+(test/run!
+  read-toml-file
+  read-json-file
+  read-sema-file
+  read-sema-non-map-throws
+  read-unknown-extension-throws
+  read-missing-file-throws
+  read-missing-optional-returns-empty
+  load-deep-merge-later-wins
+  load-merges-files-and-maps
+  load-accepts-single-map
+  load-accepts-single-path
+  interp-substitutes-env-var
+  interp-uses-default-when-missing
+  interp-env-wins-over-default
+  interp-multiple-vars-in-one-string
+  interp-missing-without-default-throws
+  env-directive-reads-var
+  env-directive-as-int
+  env-directive-as-float
+  env-directive-as-bool
+  env-directive-bad-coercion-throws
+  env-directive-default-when-missing
+  env-directive-missing-without-default-throws
+  ref-resolves-path
+  ref-resolves-after-merge
+  ref-to-ref-resolves
+  ref-target-is-expanded
+  ref-missing-path-throws
+  ref-cycle-throws
+  or-picks-first-non-nil
+  or-all-nil-returns-nil
+  or-expands-alternatives
+  profile-selected-via-opts
+  profile-merges-over-parent-level
+  profile-absent-removes-sections
+  profile-unknown-keeps-parent
+  profile-accepts-string
+  profile-selected-via-env
+  profile-applies-per-source-before-merge
+  profile-opts-beat-env
+  env-overrides-nests-on-double-underscore
+  env-overrides-kebab-cases-segments
+  env-overrides-values-stay-strings
+  env-overrides-ignores-other-vars
+  env-overrides-compose-with-load
+  get-returns-value-and-default
+  get-in-returns-nested-and-default
+  require-passes-and-returns-cfg
+  require-lists-all-missing-paths)

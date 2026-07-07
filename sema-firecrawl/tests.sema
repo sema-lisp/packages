@@ -1,0 +1,123 @@
+;; Tests for sema-firecrawl — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Everything up to the live section runs offline. Live tests hit
+;; api.firecrawl.dev and only run when FIRECRAWL_API_KEY is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Run a thunk expected to error; return the error message string.
+(define (error-message thunk)
+  (try
+    (begin (thunk) "<no error raised>")
+    (catch e (if (map? e) (get e :message) (str e)))))
+
+;; ---------------------------------------------------------------------------
+;; firecrawl/client
+;; ---------------------------------------------------------------------------
+
+(define (client-with-explicit-key)
+  (let ((c (firecrawl/client {:api-key "fc-test"})))
+    (test/assert-equal "fc-test" (:api-key c))
+    (test/assert-equal "https://api.firecrawl.dev" (:base-url c))
+    (test/assert-equal 60000 (:timeout c))))
+
+(define (client-custom-options)
+  (let ((c (firecrawl/client {:api-key "k"
+                              :base-url "https://fc.example.com/"
+                              :timeout 5000})))
+    ;; trailing slash on :base-url is stripped
+    (test/assert-equal "https://fc.example.com" (:base-url c))
+    (test/assert-equal 5000 (:timeout c))))
+
+(define (client-without-key-errors)
+  ;; Only assertable when the env var is not set in this environment.
+  (if (nil? (env "FIRECRAWL_API_KEY"))
+    (let ((msg (error-message (fn () (firecrawl/client)))))
+      (test/assert-contains msg "FIRECRAWL_API_KEY"))
+    (begin
+      (println "  (skipping no-key assertion — FIRECRAWL_API_KEY is set)")
+      (test/assert-true #t))))
+
+;; ---------------------------------------------------------------------------
+;; Argument validation (fails before any network I/O)
+;; ---------------------------------------------------------------------------
+
+(define offline-client (firecrawl/client {:api-key "fc-test"}))
+
+(define (scrape-rejects-non-string-url)
+  (test/assert-contains
+    (error-message (fn () (firecrawl/scrape offline-client 42)))
+    "url"))
+
+(define (scrape-rejects-empty-url)
+  (test/assert-throws (fn () (firecrawl/scrape offline-client ""))))
+
+(define (crawl-rejects-non-string-url)
+  (test/assert-throws (fn () (firecrawl/crawl offline-client nil))))
+
+(define (crawl-status-rejects-empty-id)
+  (test/assert-throws (fn () (firecrawl/crawl-status offline-client ""))))
+
+(define (map-rejects-non-string-url)
+  (test/assert-throws (fn () (firecrawl/map offline-client 7))))
+
+(define (search-rejects-empty-query)
+  (test/assert-contains
+    (error-message (fn () (firecrawl/search offline-client "")))
+    "query"))
+
+;; ---------------------------------------------------------------------------
+;; request plumbing (unreachable host → network error raised, no hang)
+;; ---------------------------------------------------------------------------
+
+(define (request-raises-on-unreachable-host)
+  (let ((c (firecrawl/client {:api-key "k" :base-url "http://127.0.0.1:9" :timeout 1500})))
+    (test/assert-throws (fn () (firecrawl/scrape c "https://example.com")))))
+
+;; ---------------------------------------------------------------------------
+;; Live tests — only when FIRECRAWL_API_KEY is set
+;; ---------------------------------------------------------------------------
+
+(define (live-scrape-markdown)
+  (let* ((c (firecrawl/client))
+         (doc (firecrawl/scrape c "https://example.com")))
+    (test/assert-true (string? (:markdown doc)))))
+
+(define (live-map-returns-links)
+  (let* ((c (firecrawl/client))
+         (links (firecrawl/map c "https://example.com" {:limit 5})))
+    (test/assert-true (list? links))))
+
+(define (live-search-web)
+  (let* ((c (firecrawl/client))
+         (data (firecrawl/search c "firecrawl" {:limit 3})))
+    (test/assert-true (list? (:web data)))))
+
+;; ---------------------------------------------------------------------------
+;; Runner
+;; ---------------------------------------------------------------------------
+
+(define offline-tests
+  (list client-with-explicit-key
+        client-custom-options
+        client-without-key-errors
+        scrape-rejects-non-string-url
+        scrape-rejects-empty-url
+        crawl-rejects-non-string-url
+        crawl-status-rejects-empty-id
+        map-rejects-non-string-url
+        search-rejects-empty-query
+        request-raises-on-unreachable-host))
+
+(define live-tests
+  (if (nil? (env "FIRECRAWL_API_KEY"))
+    (begin
+      (println "skipping live tests (FIRECRAWL_API_KEY not set)")
+      (list))
+    (list live-scrape-markdown
+          live-map-returns-links
+          live-search-web)))
+
+(apply test/run! (append offline-tests live-tests))

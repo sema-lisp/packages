@@ -1,0 +1,90 @@
+;; sema-graphql — a minimal GraphQL client over HTTP
+;;
+;; A client is a plain map built by (graphql/client url ...) and passed as the
+;; first argument to every call. GraphQL travels as an HTTP POST of
+;; {query, variables, operationName} and returns a {data, errors} envelope;
+;; (graphql/execute ...) returns :data and raises when the response carries
+;; GraphQL :errors. (graphql/request ...) is the raw escape hatch that returns
+;; the whole envelope (for partial-data responses). Auth is whatever headers the
+;; endpoint needs — GraphQL APIs vary — so pass them via :headers.
+
+(module sema-graphql
+  (export graphql/client
+          graphql/request
+          graphql/execute
+          graphql/query
+          graphql/mutate
+          graphql/build-body
+          graphql/error-summary)
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (graphql/client url . opts)
+    "Build a GraphQL client for the endpoint url. Options: :headers (auth etc., default {}), :timeout in ms (default 30000)."
+    (when (or (not (string? url)) (string/empty? url))
+      (error "graphql: endpoint url must be a non-empty string — pass e.g. \"https://api.example.com/graphql\""))
+    (let ((o (if (null? opts) {} (first opts))))
+      {:url url
+       :headers (get o :headers {})
+       :timeout (get o :timeout 30000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Pure helpers (useful on their own, testable offline)
+  ;; -------------------------------------------------------------------------
+
+  (define (graphql/build-body query variables operation-name)
+    "Build the JSON request-body map for a GraphQL POST: {:query :variables} plus :operationName when given."
+    (let ((b {:query query :variables (or variables {})}))
+      (if (nil? operation-name) b (assoc b :operationName operation-name))))
+
+  (define (graphql/error-summary errors)
+    "Join a GraphQL errors list into one '; '-separated message string."
+    (string/join
+      (map (fn (e) (if (map? e) (get e :message (str e)) (str e))) errors)
+      "; "))
+
+  ;; -------------------------------------------------------------------------
+  ;; Escape hatch — returns the full envelope, raising only on transport errors
+  ;; -------------------------------------------------------------------------
+
+  (define (graphql/request client body)
+    "POST a raw GraphQL body map and return the decoded response envelope (with :data and/or :errors). Raises only on transport/non-2xx HTTP errors, not on GraphQL :errors — use this when you want partial data."
+    (let* ((resp (http/post (:url client) body
+                            {:headers (:headers client) :timeout (:timeout client)}))
+           (status (:status resp))
+           (raw (:body resp))
+           (data (if (or (nil? raw) (string/empty? (string/trim raw))) {} (json/decode raw))))
+      (if (and (>= status 200) (< status 300))
+        data
+        (error (format "graphql: POST ~a → ~a: ~a" (:url client) status
+                       (if (and (map? data) (contains? data :errors))
+                         (graphql/error-summary (get data :errors))
+                         (string/take (string/trim raw) 200)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Execute — the common case: run a document, get :data, raise on :errors
+  ;; -------------------------------------------------------------------------
+
+  (define (graphql/execute client query . rest)
+    "Run a GraphQL document and return its :data. Optional trailing args: a variables map, then an opts map (:operation-name). Raises if the response carries GraphQL :errors (with all messages joined)."
+    (when (or (not (string? query)) (string/empty? query))
+      (error "graphql: query must be a non-empty string — pass a GraphQL document"))
+    (let* ((variables (if (>= (length rest) 1) (nth rest 0) {}))
+           (opts      (if (>= (length rest) 2) (nth rest 1) {}))
+           (op        (get opts :operation-name))
+           (envelope  (graphql/request client (graphql/build-body query variables op)))
+           (errors    (get envelope :errors)))
+      (if (and (list? errors) (not (empty? errors)))
+        (error (format "graphql: ~a — ~a" (:url client) (graphql/error-summary errors)))
+        (get envelope :data))))
+
+  ;; Semantic aliases — GraphQL queries and mutations share one transport.
+  (define (graphql/query client query . rest)
+    "Run a GraphQL query (a read). Alias for graphql/execute; see it for options."
+    (apply graphql/execute client query rest))
+
+  (define (graphql/mutate client query . rest)
+    "Run a GraphQL mutation (a write). Alias for graphql/execute; see it for options."
+    (apply graphql/execute client query rest)))

@@ -1,0 +1,184 @@
+;; sema-upstash-vector — Upstash Vector database client over its REST API
+;;
+;; A client is a plain map built by (upstash-vector/client ...) and passed as
+;; the first argument to every call. Upstash wraps every successful response in
+;; {:result ...}; the wrappers here return the :result payload. Non-2xx
+;; responses raise an error carrying method, path, status, and Upstash's own
+;; error message. (upstash-vector/request ...) is the raw escape hatch for
+;; endpoints the wrappers don't cover.
+;;
+;; Namespaces are addressed by appending the namespace to the path
+;; (e.g. /query/my-namespace); the default namespace is the empty string.
+
+(module sema-upstash-vector
+  (export upstash-vector/client
+          upstash-vector/request
+          upstash-vector/upsert!
+          upstash-vector/query
+          upstash-vector/fetch
+          upstash-vector/delete!
+          upstash-vector/info
+          upstash-vector/reset!)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: percent-encoding for path segments (RFC 3986 unreserved set)
+  ;; -------------------------------------------------------------------------
+
+  (define hex-digits "0123456789ABCDEF")
+
+  (define (hex2 n)
+    (string-append
+      (substring hex-digits (floor (/ n 16)) (+ (floor (/ n 16)) 1))
+      (substring hex-digits (mod n 16) (+ (mod n 16) 1))))
+
+  (define (utf8-bytes cp)
+    (cond
+      ((< cp 128) (list cp))
+      ((< cp 2048)
+       (list (+ 192 (floor (/ cp 64)))
+             (+ 128 (mod cp 64))))
+      ((< cp 65536)
+       (list (+ 224 (floor (/ cp 4096)))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))
+      (#t
+       (list (+ 240 (floor (/ cp 262144)))
+             (+ 128 (mod (floor (/ cp 4096)) 64))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))))
+
+  ;; RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~"
+  (define (unreserved? cp)
+    (or (and (>= cp 48) (<= cp 57))
+        (and (>= cp 65) (<= cp 90))
+        (and (>= cp 97) (<= cp 122))
+        (= cp 45) (= cp 46) (= cp 95) (= cp 126)))
+
+  (define (percent-encode s)
+    (string/join
+      (map (fn (cp)
+             (if (unreserved? cp)
+               (string/from-codepoints (list cp))
+               (string/join
+                 (map (fn (b) (string-append "%" (hex2 b))) (utf8-bytes cp))
+                 "")))
+           (string/codepoints s))
+      ""))
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (upstash-vector/client . opts)
+    "Build an Upstash Vector client map. Options: :url (default: UPSTASH_VECTOR_REST_URL env var — your index REST URL), :token (default: UPSTASH_VECTOR_REST_TOKEN env var), :timeout in ms (default 30000). Errors if the URL or token is missing."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (url (or (get o :url) (env "UPSTASH_VECTOR_REST_URL")))
+           (token (or (get o :token) (env "UPSTASH_VECTOR_REST_TOKEN"))))
+      (when (or (nil? url) (and (string? url) (string/empty? (string/trim url))))
+        (error "upstash-vector/client: no url — pass {:url \"https://xxx.upstash.io\"} or set the UPSTASH_VECTOR_REST_URL environment variable"))
+      (when (nil? token)
+        (error "upstash-vector/client: no token — pass {:token \"...\"} or set the UPSTASH_VECTOR_REST_TOKEN environment variable"))
+      {:url (string/chop-end url "/")
+       :token token
+       :timeout (get o :timeout 30000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: request plumbing
+  ;; -------------------------------------------------------------------------
+
+  (define (client-headers client)
+    {"Authorization" (string-append "Bearer " (:token client))
+     "Content-Type" "application/json"})
+
+  (define (build-url client path)
+    (string-append (:url client) (string/ensure-start path "/")))
+
+  ;; Append a namespace to an endpoint path; empty namespace = default namespace.
+  (define (ns-path base namespace)
+    (if (or (nil? namespace)
+            (and (string? namespace) (string/empty? (string/trim namespace))))
+      base
+      (string-append base "/" (percent-encode namespace))))
+
+  ;; Upstash errors look like {:error "..." :status 422}.
+  (define (api-error-message body)
+    (let ((decoded (try (json/decode body) (catch e nil))))
+      (if (map? decoded)
+        (let ((err (get decoded :error)))
+          (if (string? err)
+            err
+            (string/take (string/trim (or body "")) 200)))
+        (string/take (string/trim (or body "")) 200))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (string/empty? (string/trim body)))
+      {}
+      (json/decode body)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Escape hatch
+  ;; -------------------------------------------------------------------------
+
+  (define (upstash-vector/request client method path body)
+    "Make a raw Upstash Vector request. method is \"GET\"/\"POST\"/\"DELETE\", path an API path (\"/query\", \"/upsert/my-namespace\"). body is a map/list (sent as JSON) or nil. Returns the full decoded response map ({:result ...}); raises on non-2xx."
+    (let* ((url (build-url client path))
+           (opts {:headers (client-headers client) :timeout (:timeout client)})
+           (resp (if (nil? body)
+                   (http/request method url opts)
+                   (http/request method url opts body)))
+           (status (:status resp)))
+      (if (and (>= status 200) (< status 300))
+        (decode-body (:body resp))
+        (error (format "upstash-vector: ~a ~a → ~a: ~a"
+                       method path status (api-error-message (:body resp)))))))
+
+  (define (result client method path body)
+    (get (upstash-vector/request client method path body) :result))
+
+  ;; -------------------------------------------------------------------------
+  ;; Vectors
+  ;; -------------------------------------------------------------------------
+
+  (define (upstash-vector/upsert! client vectors . opts)
+    "Insert or overwrite vectors. vectors is a map, or a list of maps, each with :id, :vector, and optional :metadata / :data. opts: :namespace (default \"\"). Returns Upstash's result (\"Success\")."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (path (ns-path "/upsert" (get o :namespace ""))))
+      (result client "POST" path vectors)))
+
+  (define (upstash-vector/query client vector . opts)
+    "Query for the nearest vectors to vector (a list of numbers). opts: :top-k (default 10), :include-metadata (default #t), :include-vectors (default #f), :include-data (default #f), :filter (a metadata filter string), :namespace (default \"\"). Returns a list of matches ({:id ... :score ... :metadata ...})."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (body0 {:vector vector
+                   :topK (get o :top-k 10)
+                   :includeMetadata (get o :include-metadata #t)
+                   :includeVectors (get o :include-vectors #f)
+                   :includeData (get o :include-data #f)})
+           (body (if (contains? o :filter) (assoc body0 :filter (get o :filter)) body0))
+           (path (ns-path "/query" (get o :namespace ""))))
+      (result client "POST" path body)))
+
+  (define (upstash-vector/fetch client ids . opts)
+    "Fetch vectors by id. ids is a list of ids (strings or numbers). opts: :include-metadata (default #t), :include-vectors (default #f), :include-data (default #f), :namespace (default \"\"). Returns a list of vectors (nil entries for ids not found)."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (body {:ids ids
+                  :includeMetadata (get o :include-metadata #t)
+                  :includeVectors (get o :include-vectors #f)
+                  :includeData (get o :include-data #f)})
+           (path (ns-path "/fetch" (get o :namespace ""))))
+      (result client "POST" path body)))
+
+  (define (upstash-vector/delete! client ids . opts)
+    "Delete vectors by id. ids is a list of ids (strings or numbers). opts: :namespace (default \"\"). Returns a map with the number deleted ({:deleted N})."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (path (ns-path "/delete" (get o :namespace ""))))
+      (result client "DELETE" path {:ids ids})))
+
+  (define (upstash-vector/info client)
+    "Return index stats: vector count, pending count, dimension, similarity function, and per-namespace details."
+    (result client "GET" "/info" nil))
+
+  (define (upstash-vector/reset! client . opts)
+    "Delete every vector in a namespace. opts: :namespace (default \"\" = the default namespace). Returns \"Success\". Irreversible."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (path (ns-path "/reset" (get o :namespace ""))))
+      (result client "POST" path nil))))

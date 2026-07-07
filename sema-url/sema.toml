@@ -1,0 +1,8 @@
+[package]
+name = "sema-url"
+version = "0.1.0"
+description = "URL parsing, building, resolving, and query-string manipulation"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

@@ -1,0 +1,156 @@
+;; sema-unstructured — Unstructured.io document partitioning client
+;;
+;; A client is a plain map built by (unstructured/client ...) and passed as the
+;; first argument to every call. The core operation, (unstructured/partition ...),
+;; uploads a document (PDF, image, DOCX, HTML, ...) as a multipart form and
+;; returns the API's JSON array of element maps — each a paragraph, title, table,
+;; or list item with its text and metadata. Non-2xx statuses raise an error
+;; carrying the method, path, status, and the API's own message.
+;; (unstructured/request ...) is the raw escape hatch every wrapper is built on.
+
+(module sema-unstructured
+  (export unstructured/client
+          unstructured/request
+          unstructured/partition
+          unstructured/text-of)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: value coercion for multipart form fields
+  ;; -------------------------------------------------------------------------
+
+  (define (key->string k)
+    (cond
+      ((keyword? k) (keyword/to-string k))
+      ((string? k) k)
+      (#t (str k))))
+
+  ;; Form fields are always strings; booleans become "true"/"false" (not "#t").
+  (define (val->form-string v)
+    (cond
+      ((string? v) v)
+      ((equal? v #t) "true")
+      ((equal? v #f) "false")
+      (#t (str v))))
+
+  ;; Last path segment of a filesystem path ("docs/paper.pdf" → "paper.pdf").
+  (define (basename path)
+    (let ((seg (last (string/split path "/"))))
+      (if (or (nil? seg) (string/empty? seg)) path seg)))
+
+  ;; One string form part: {:name .. :content ..}.
+  (define (string-part name value)
+    {:name name :content (val->form-string value)})
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (unstructured/client . opts)
+    "Build an Unstructured client map. Options: :api-key (default: UNSTRUCTURED_API_KEY env var), :base-url (default \"https://api.unstructuredapp.io\"), :timeout in ms (default 120000). Errors if no API key is found."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (api-key (or (get o :api-key) (env "UNSTRUCTURED_API_KEY"))))
+      (when (nil? api-key)
+        (error "unstructured: no API key — pass {:api-key \"...\"} or set the UNSTRUCTURED_API_KEY environment variable"))
+      {:api-key api-key
+       :base-url (string/chop-end (get o :base-url "https://api.unstructuredapp.io") "/")
+       :timeout (get o :timeout 120000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: request plumbing
+  ;; -------------------------------------------------------------------------
+
+  (define (client-headers client)
+    {"unstructured-api-key" (:api-key client)
+     "accept" "application/json"})
+
+  (define (build-url client path)
+    (if (string/starts-with? path "http")
+      path
+      (string-append (:base-url client) (string/ensure-start path "/"))))
+
+  ;; Best error message we can pull from a failed response body. The API returns
+  ;; JSON with a :detail (sometimes :message) field on errors.
+  (define (api-error-message body)
+    (let ((decoded (try (json/decode body) (catch e nil))))
+      (cond
+        ((and (map? decoded) (contains? decoded :detail))
+         (let ((d (get decoded :detail))) (if (string? d) d (str d))))
+        ((and (map? decoded) (contains? decoded :message)) (get decoded :message))
+        ((and (string? body) (> (string-length (string/trim body)) 0))
+         (string/take (string/trim body) 200))
+        (#t "unknown error"))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (string/empty? (string/trim body)))
+      nil
+      (json/decode body)))
+
+  (define (unstructured/request client method path opts)
+    "Make a raw Unstructured API request; the escape hatch every wrapper uses. method is \"GET\"/\"POST\"/..., path an API path (\"/general/v0/general\") or full URL. opts is a map: :multipart (list of {:name .. :content <string|bytevector> :filename ..?} parts) for form uploads, :body (map → JSON body) otherwise. Returns the decoded JSON body (nil when empty); raises on non-2xx with method, path, status, and the API message."
+    (let* ((url (build-url client path))
+           (multipart (get opts :multipart))
+           (base-opts {:headers (client-headers client) :timeout (:timeout client)})
+           (req-opts (if (nil? multipart) base-opts (assoc base-opts :multipart multipart)))
+           (body (get opts :body))
+           (resp (if (nil? body)
+                   (http/request method url req-opts)
+                   (http/request method url req-opts body)))
+           (status (:status resp)))
+      (if (and (>= status 200) (< status 300))
+        (decode-body (:body resp))
+        (error (format "unstructured: ~a ~a → ~a: ~a"
+                       method path status (api-error-message (:body resp)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Partition
+  ;; -------------------------------------------------------------------------
+
+  ;; Resolve a source into {:bytes bv :filename str}. A string is a filesystem
+  ;; path (read now); a map must already carry :bytes and :filename.
+  (define (resolve-source source)
+    (cond
+      ((string? source)
+       {:bytes (file/read-bytes source) :filename (basename source)})
+      ((and (map? source) (contains? source :bytes) (contains? source :filename))
+       {:bytes (get source :bytes) :filename (get source :filename)})
+      (#t
+       (error "unstructured/partition: source must be a file path string or a {:bytes <bytevector> :filename \"...\"} map — got something else"))))
+
+  ;; Build the multipart part list: the file, then any string form fields.
+  (define (partition-parts resolved o)
+    (let* ((file-part {:name "files"
+                       :content (get resolved :bytes)
+                       :filename (get resolved :filename)})
+           (with-strategy
+             (if (nil? (get o :strategy))
+               (list)
+               (list (string-part "strategy" (get o :strategy)))))
+           (with-chunking
+             (if (nil? (get o :chunking-strategy))
+               (list)
+               (list (string-part "chunking_strategy" (get o :chunking-strategy)))))
+           (extra (get o :params {}))
+           (extra-parts
+             (map (fn (k) (string-part (key->string k) (get extra k)))
+                  (keys extra))))
+      (append (list file-part) with-strategy with-chunking extra-parts)))
+
+  (define (unstructured/partition client source . opts)
+    "Partition a document into element maps via POST /general/v0/general. source is either a file path string or a {:bytes <bytevector> :filename \"name.ext\"} map (bytes are uploaded verbatim). Options map: :strategy (e.g. \"auto\", \"hi_res\", \"fast\", \"ocr_only\", \"vlm\"; omitted → API default), :chunking-strategy (e.g. \"by_title\", \"basic\"; omitted → no chunking), :params (map of any other form fields, keyword or string keys, e.g. {:languages \"eng\" :coordinates #t}). Returns a list of element maps ({:type .. :element_id .. :text .. :metadata ..})."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (resolved (resolve-source source))
+           (parts (partition-parts resolved o)))
+      (unstructured/request client "POST" "/general/v0/general" {:multipart parts})))
+
+  ;; -------------------------------------------------------------------------
+  ;; Helpers over partition results (pure)
+  ;; -------------------------------------------------------------------------
+
+  (define (unstructured/text-of elements)
+    "Join the :text of a partition element list into a single newline-separated string. Elements missing :text contribute nothing. Accepts nil or an empty list (→ \"\")."
+    (if (or (nil? elements) (empty? elements))
+      ""
+      (string/join
+        (filter (fn (s) (not (string/empty? s)))
+                (map (fn (el) (or (and (map? el) (get el :text)) "")) elements))
+        "\n"))))

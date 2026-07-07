@@ -1,0 +1,158 @@
+;; Tests for sema-html — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; --- escaping ---------------------------------------------------------------
+
+(define (escape-entities)
+  (test/assert-equal "&amp;&lt;&gt;&quot;&#39;" (html/escape "&<>\"'")))
+
+(define (escape-plain-passthrough)
+  (test/assert-equal "hello" (html/escape "hello")))
+
+(define (render-escapes-text-children)
+  (test/assert-equal "<p>1 &lt; 2 &amp;&amp; 3 &gt; 2</p>"
+                     (html/render (list :p "1 < 2 && 3 > 2"))))
+
+(define (render-escapes-attr-values)
+  (test/assert-equal "<div title=\"say &quot;hi&quot; &amp; wave\"></div>"
+                     (html/render (list :div {:title "say \"hi\" & wave"}))))
+
+;; --- basic rendering --------------------------------------------------------
+
+(define (render-simple-element)
+  (test/assert-equal "<h1>Hello</h1>" (html/render (list :h1 "Hello"))))
+
+(define (render-optional-attrs-with-map)
+  (test/assert-equal "<h1 class=\"big\">Hello</h1>"
+                     (html/render (list :h1 {:class "big"} "Hello"))))
+
+(define (render-legacy-nil-attrs-still-works)
+  ;; old 0.1.x shape: explicit nil where attrs go renders identically
+  (test/assert-equal "<h1>Hello</h1>" (html/render (list :h1 nil "Hello"))))
+
+(define (render-empty-element)
+  (test/assert-equal "<div></div>" (html/render (list :div))))
+
+(define (render-nested-elements)
+  (test/assert-equal "<div class=\"card\"><h1>Hi</h1><p>Body</p></div>"
+                     (html/render
+                       (list :div {:class "card"}
+                         (list :h1 "Hi")
+                         (list :p "Body")))))
+
+(define (render-number-child)
+  (test/assert-equal "<span>42</span>" (html/render (list :span 42))))
+
+(define (render-bare-string-node)
+  (test/assert-equal "just &amp; text" (html/render "just & text")))
+
+;; --- attributes -------------------------------------------------------------
+
+(define (render-boolean-attr-true-is-bare)
+  (test/assert-equal "<input disabled type=\"text\">"
+                     (html/render (list :input {:type "text" :disabled #t}))))
+
+(define (render-boolean-attr-false-is-omitted)
+  (test/assert-equal "<input type=\"text\">"
+                     (html/render (list :input {:type "text" :disabled #f}))))
+
+(define (render-nil-attr-is-omitted)
+  (test/assert-equal "<div>x</div>"
+                     (html/render (list :div {:class nil} "x"))))
+
+(define (render-keyword-attr-value)
+  (test/assert-equal "<input type=\"checkbox\">"
+                     (html/render (list :input {:type :checkbox}))))
+
+(define (render-number-attr-value)
+  (test/assert-equal "<td colspan=\"2\">x</td>"
+                     (html/render (list :td {:colspan 2} "x"))))
+
+(define (render-attrs-in-sorted-key-order)
+  (test/assert-equal "<a href=\"/x\" id=\"l\" rel=\"me\">x</a>"
+                     (html/render (list :a {:rel "me" :href "/x" :id "l"} "x"))))
+
+;; --- void elements ----------------------------------------------------------
+
+(define (render-void-element)
+  (test/assert-equal "<br>" (html/render (list :br))))
+
+(define (render-void-element-with-attrs)
+  (test/assert-equal "<img alt=\"Logo\" src=\"logo.png\">"
+                     (html/render (list :img {:src "logo.png" :alt "Logo"}))))
+
+;; --- splicing ---------------------------------------------------------------
+
+(define (render-splices-child-list-of-nodes)
+  (test/assert-equal "<ul><li>a</li><li>b</li></ul>"
+                     (html/render
+                       (list :ul
+                         (map (fn (x) (list :li x)) (list "a" "b"))))))
+
+(define (render-splices-mixed-with-siblings)
+  (test/assert-equal "<div><h1>T</h1><p>a</p><p>b</p><hr></div>"
+                     (html/render
+                       (list :div
+                         (list :h1 "T")
+                         (list (list :p "a") (list :p "b"))
+                         (list :hr)))))
+
+(define (render-splices-empty-list-to-nothing)
+  (test/assert-equal "<div></div>" (html/render (list :div (list)))))
+
+;; --- raw --------------------------------------------------------------------
+
+(define (render-raw-is-not-escaped)
+  (test/assert-equal "<div><b>bold</b></div>"
+                     (html/render (list :div (html/raw "<b>bold</b>")))))
+
+(define (render-raw-at-top-level)
+  (test/assert-equal "<b>x</b>" (html/render (html/raw "<b>x</b>"))))
+
+;; --- doctype & page ---------------------------------------------------------
+
+(define (doctype-string)
+  (test/assert-equal "<!DOCTYPE html>" (html/doctype)))
+
+(define (page-renders-full-document)
+  (test/assert-equal
+    (string-append
+      "<!DOCTYPE html>\n"
+      "<html><head><title>My Site</title><meta charset=\"utf-8\"></head>"
+      "<body><h1>Welcome</h1><p>Hello!</p></body></html>")
+    (html/page
+      (list (list :title "My Site")
+            (list :meta {:charset "utf-8"}))
+      (list (list :h1 "Welcome")
+            (list :p "Hello!")))))
+
+(test/run!
+  escape-entities
+  escape-plain-passthrough
+  render-escapes-text-children
+  render-escapes-attr-values
+  render-simple-element
+  render-optional-attrs-with-map
+  render-legacy-nil-attrs-still-works
+  render-empty-element
+  render-nested-elements
+  render-number-child
+  render-bare-string-node
+  render-boolean-attr-true-is-bare
+  render-boolean-attr-false-is-omitted
+  render-nil-attr-is-omitted
+  render-keyword-attr-value
+  render-number-attr-value
+  render-attrs-in-sorted-key-order
+  render-void-element
+  render-void-element-with-attrs
+  render-splices-child-list-of-nodes
+  render-splices-mixed-with-siblings
+  render-splices-empty-list-to-nothing
+  render-raw-is-not-escaped
+  render-raw-at-top-level
+  doctype-string
+  page-renders-full-document)

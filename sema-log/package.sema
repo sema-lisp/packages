@@ -1,0 +1,228 @@
+;; sema-log — leveled, structured logging with pluggable appenders
+;;
+;; Levels (:trace < :debug < :info < :warn < :error) gate log calls against a
+;; global minimum. Every call builds an event map and hands it to each
+;; registered appender:
+;;
+;;   {:level :info :message "..." :context {...} :timestamp "2026-07-07T12:00:00Z"}
+;;
+;; The default appender writes human-readable lines to stderr, coloring the
+;; level unless SEMA_LOG_NO_COLOR or NO_COLOR is set. SEMA_LOG_LEVEL (e.g.
+;; "debug") sets the initial minimum level at import time.
+;;
+;; Naming: log/info, log/warn, log/error, and log/debug are reserved by Sema's
+;; builtin printers, so the level functions are !-suffixed (log/info! etc.),
+;; matching log/log!.
+
+(module sema-log
+  (export log/trace!
+          log/debug!
+          log/info!
+          log/warn!
+          log/error!
+          log/log!
+          log/set-level!
+          log/level
+          log/add-appender!
+          log/remove-appender!
+          log/set-appenders!
+          log/appenders
+          log/with-context
+          log/file-appender
+          log/json-appender
+          log/format-line)
+
+  ;; ---------------------------------------------------------------------
+  ;; Levels
+  ;; ---------------------------------------------------------------------
+
+  (define level-ranks {:trace 0 :debug 1 :info 2 :warn 3 :error 4})
+
+  (define (level-rank level)
+    (let ((rank (get level-ranks level)))
+      (when (nil? rank)
+        (error (format "sema-log: unknown level ~a — use one of :trace :debug :info :warn :error" level)))
+      rank))
+
+  ;; "info", "INFO", or ":info" → :info; anything unrecognized → nil.
+  (define (parse-level s)
+    (if (string? s)
+      (let* ((trimmed (string/trim s))
+             (bare    (if (string/starts-with? trimmed ":")
+                        (substring trimmed 1 (string-length trimmed))
+                        trimmed))
+             (lower   (string/lower bare)))
+        (cond
+          ((= lower "trace") :trace)
+          ((= lower "debug") :debug)
+          ((= lower "info")  :info)
+          ((= lower "warn")  :warn)
+          ((= lower "error") :error)
+          (#t nil)))
+      nil))
+
+  ;; ":info" → "INFO"
+  (define (level-label level)
+    (let ((s (str level)))
+      (string/upper (substring s 1 (string-length s)))))
+
+  ;; ---------------------------------------------------------------------
+  ;; Formatting (private except log/format-line)
+  ;; ---------------------------------------------------------------------
+
+  (define (color-level level label)
+    (cond
+      ((= level :trace) (term/dim label))
+      ((= level :debug) (term/cyan label))
+      ((= level :info)  (term/green label))
+      ((= level :warn)  (term/yellow label))
+      ((= level :error) (term/red label))
+      (#t label)))
+
+  (define (color?)
+    (and (nil? (env "SEMA_LOG_NO_COLOR"))
+         (nil? (env "NO_COLOR"))))
+
+  ;; " k=v k2=v2" for a context map (deterministic: map entries are key-sorted).
+  (define (format-context ctx)
+    (if (or (nil? ctx) (= 0 (count ctx)))
+      ""
+      (apply string-append
+             (map (fn (entry)
+                    (let ((k (str (first entry))))
+                      (format " ~a=~a"
+                              (substring k 1 (string-length k))
+                              (str (cadr entry)))))
+                  (map/entries ctx)))))
+
+  (define (format-event event colorize)
+    (let* ((level (get event :level))
+           (label (level-label level)))
+      (format "~a ~a ~a~a"
+              (get event :timestamp)
+              (if colorize (color-level level label) label)
+              (get event :message)
+              (format-context (get event :context)))))
+
+  (define (log/format-line event)
+    "Format an event map as the default plain-text line: \"<timestamp> LEVEL message key=val ...\". No ANSI colors — useful for custom appenders."
+    (format-event event #f))
+
+  ;; ---------------------------------------------------------------------
+  ;; Appenders
+  ;; ---------------------------------------------------------------------
+
+  (define (stderr-appender event)
+    (io/println-error (format-event event (color?))))
+
+  (define (log/file-appender path)
+    "Build an appender fn that appends default-format lines to the file at path."
+    (fn (event)
+      (file/append path (string-append (log/format-line event) "\n"))))
+
+  (define (log/json-appender path)
+    "Build an appender fn that appends one JSON object per event (JSON Lines) to the file at path."
+    (fn (event)
+      (file/append path (string-append (json/encode event) "\n"))))
+
+  ;; ---------------------------------------------------------------------
+  ;; Module state
+  ;; ---------------------------------------------------------------------
+
+  (define state
+    {:level     (let ((from-env (parse-level (env "SEMA_LOG_LEVEL"))))
+                  (if (nil? from-env) :info from-env))
+     :appenders {:stderr stderr-appender}
+     :context   {}})
+
+  (define (log/set-level! level)
+    "Set the global minimum level (:trace :debug :info :warn or :error). Calls below it are no-ops."
+    (level-rank level)                    ; validates
+    (set! state (assoc state :level level))
+    level)
+
+  (define (log/level)
+    "Return the current minimum level keyword."
+    (get state :level))
+
+  (define (log/add-appender! name f)
+    "Register appender fn f under a keyword name. Replaces any appender with the same name."
+    (set! state (map/assoc-in state (list :appenders name) f))
+    name)
+
+  (define (log/remove-appender! name)
+    "Remove the appender registered under name. Unknown names are ignored."
+    (set! state (assoc state :appenders (dissoc (get state :appenders) name)))
+    name)
+
+  (define (log/set-appenders! appenders)
+    "Replace the whole appender registry with a {name fn} map."
+    (when (not (map? appenders))
+      (error (format "sema-log: log/set-appenders! expects a map of name → fn — got ~a" appenders)))
+    (set! state (assoc state :appenders appenders))
+    appenders)
+
+  (define (log/appenders)
+    "Return the current appender registry as a {name fn} map."
+    (get state :appenders))
+
+  ;; ---------------------------------------------------------------------
+  ;; Logging
+  ;; ---------------------------------------------------------------------
+
+  (define (reraise e)
+    (if (and (map? e) (contains? e :message))
+      (error (get e :message))
+      (error (str e))))
+
+  (define (log/log! level message . rest)
+    "Log message at level with an optional context map; dispatches an event map to every appender. Returns nil."
+    (let ((min-rank (level-rank (get state :level)))
+          (rank     (level-rank level)))
+      (when (>= rank min-rank)
+        (let* ((ctx   (if (null? rest) {} (first rest)))
+               (event {:level     level
+                       :message   message
+                       :context   (merge (get state :context) ctx)
+                       :timestamp (time/format (time/now) "%Y-%m-%dT%H:%M:%SZ")}))
+          (for-each (fn (entry) ((cadr entry) event))
+                    (map/entries (get state :appenders)))))
+      nil))
+
+  (define (log/trace! message . rest)
+    "Log at :trace with an optional context map."
+    (apply log/log! :trace message rest))
+
+  (define (log/debug! message . rest)
+    "Log at :debug with an optional context map."
+    (apply log/log! :debug message rest))
+
+  (define (log/info! message . rest)
+    "Log at :info with an optional context map."
+    (apply log/log! :info message rest))
+
+  (define (log/warn! message . rest)
+    "Log at :warn with an optional context map."
+    (apply log/log! :warn message rest))
+
+  (define (log/error! message . rest)
+    "Log at :error with an optional context map."
+    (apply log/log! :error message rest))
+
+  ;; ---------------------------------------------------------------------
+  ;; Dynamic context
+  ;; ---------------------------------------------------------------------
+
+  (define (log/with-context ctx thunk)
+    "Merge ctx into the context of every event logged while thunk runs, then restore. Nests; returns thunk's value."
+    (let ((saved (get state :context)))
+      (set! state (assoc state :context (merge saved ctx)))
+      (let ((result nil)
+            (err    nil)
+            (threw  #f))
+        (try
+          (set! result (thunk))
+          (catch e (begin (set! err e) (set! threw #t))))
+        (set! state (assoc state :context saved))
+        (when threw (reraise err))
+        result))))

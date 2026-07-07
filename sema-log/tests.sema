@@ -1,0 +1,210 @@
+;; Tests for sema-log — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; ---------------------------------------------------------------------------
+;; Capturing appender — collects event maps into a mutable list
+;; ---------------------------------------------------------------------------
+
+(define captured (list))
+
+(define (capture-appender event)
+  (set! captured (append captured (list event))))
+
+;; Reset all sema-log state and start capturing.
+(define (reset!)
+  (set! captured (list))
+  (log/set-level! :trace)
+  (log/set-appenders! {:capture capture-appender}))
+
+(define (last-event) (last captured))
+
+;; ---------------------------------------------------------------------------
+;; Events & levels
+;; ---------------------------------------------------------------------------
+
+(define (event-shape)
+  (reset!)
+  (log/info! "hello" {:user-id 42})
+  (let ((e (last-event)))
+    (test/assert-equal :info (get e :level))
+    (test/assert-equal "hello" (get e :message))
+    (test/assert-equal {:user-id 42} (get e :context))
+    ;; Timestamp is ISO 8601 UTC — assert shape, not value.
+    (test/assert-true (regex/match? #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+                                    (get e :timestamp)))))
+
+(define (context-defaults-to-empty-map)
+  (reset!)
+  (log/info! "bare")
+  (test/assert-equal {} (get (last-event) :context)))
+
+(define (all-level-fns-tag-their-level)
+  (reset!)
+  (log/trace! "t") (log/debug! "d") (log/info! "i") (log/warn! "w") (log/error! "e")
+  (test/assert-equal (list :trace :debug :info :warn :error)
+                     (map #(get % :level) captured)))
+
+(define (level-filtering-drops-below-minimum)
+  (reset!)
+  (log/set-level! :warn)
+  (log/trace! "no") (log/debug! "no") (log/info! "no")
+  (log/warn! "yes") (log/error! "yes")
+  (test/assert-equal (list :warn :error) (map #(get % :level) captured)))
+
+(define (set-level-returns-and-reports)
+  (reset!)
+  (test/assert-equal :debug (log/set-level! :debug))
+  (test/assert-equal :debug (log/level)))
+
+(define (set-level-rejects-unknown)
+  (reset!)
+  (test/assert-throws (fn () (log/set-level! :loud))))
+
+(define (log!-rejects-unknown-level)
+  (reset!)
+  (test/assert-throws (fn () (log/log! :loud "msg"))))
+
+;; ---------------------------------------------------------------------------
+;; Dynamic context
+;; ---------------------------------------------------------------------------
+
+(define (with-context-merges)
+  (reset!)
+  (log/with-context {:request-id "r1"}
+    (fn () (log/info! "in" {:step 1})))
+  (test/assert-equal {:request-id "r1" :step 1} (get (last-event) :context)))
+
+(define (with-context-call-site-wins)
+  (reset!)
+  (log/with-context {:step 0}
+    (fn () (log/info! "in" {:step 9})))
+  (test/assert-equal {:step 9} (get (last-event) :context)))
+
+(define (with-context-nests-and-restores)
+  (reset!)
+  (log/with-context {:a 1}
+    (fn ()
+      (log/with-context {:b 2}
+        (fn () (log/info! "inner")))
+      (log/info! "outer")))
+  (log/info! "after")
+  (test/assert-equal (list {:a 1 :b 2} {:a 1} {})
+                     (map #(get % :context) captured)))
+
+(define (with-context-returns-thunk-value)
+  (reset!)
+  (test/assert-equal 42 (log/with-context {:a 1} (fn () 42))))
+
+(define (with-context-restores-on-error)
+  (reset!)
+  (test/assert-throws
+    (fn () (log/with-context {:a 1} (fn () (error "boom")))))
+  (log/info! "after")
+  (test/assert-equal {} (get (last-event) :context)))
+
+;; ---------------------------------------------------------------------------
+;; Appender registry
+;; ---------------------------------------------------------------------------
+
+(define (add-and-remove-appenders)
+  (reset!)
+  (define other-events (list))
+  (define (other-appender event)
+    (set! other-events (append other-events (list event))))
+  (log/add-appender! :other other-appender)
+  (log/info! "both")
+  (log/remove-appender! :other)
+  (log/info! "one")
+  (test/assert-equal 1 (length other-events))
+  (test/assert-equal 2 (length captured)))
+
+(define (set-appenders-replaces-registry)
+  (reset!)
+  (log/set-appenders! {})
+  (log/info! "dropped")
+  (test/assert-equal (list) captured)
+  (test/assert-equal {} (log/appenders)))
+
+(define (set-appenders-rejects-non-map)
+  (reset!)
+  (test/assert-throws (fn () (log/set-appenders! (list 1 2)))))
+
+;; ---------------------------------------------------------------------------
+;; Formatting
+;; ---------------------------------------------------------------------------
+
+(define (format-line-default-format)
+  (test/assert-equal
+    "2026-07-07T12:00:00Z INFO deploy finished region=eu user-id=42"
+    (log/format-line {:level     :info
+                      :message   "deploy finished"
+                      :context   {:user-id 42 :region "eu"}
+                      :timestamp "2026-07-07T12:00:00Z"})))
+
+(define (format-line-no-context)
+  (test/assert-equal
+    "2026-07-07T12:00:00Z ERROR boom"
+    (log/format-line {:level     :error
+                      :message   "boom"
+                      :context   {}
+                      :timestamp "2026-07-07T12:00:00Z"})))
+
+;; ---------------------------------------------------------------------------
+;; File & JSON appenders
+;; ---------------------------------------------------------------------------
+
+(define tmp-dir (or (env "TMPDIR") "/tmp"))
+(define file-log-path (string-append tmp-dir "/sema-log-test-file.log"))
+(define json-log-path (string-append tmp-dir "/sema-log-test-json.log"))
+
+(define (file-appender-appends-lines)
+  (reset!)
+  (when (file/exists? file-log-path) (file/delete file-log-path))
+  (log/set-appenders! {:file (log/file-appender file-log-path)})
+  (log/info! "first" {:n 1})
+  (log/warn! "second")
+  (let ((lines (file/read-lines file-log-path)))
+    (test/assert-equal 2 (length lines))
+    (test/assert-contains (first lines) "INFO first n=1")
+    (test/assert-contains (cadr lines) "WARN second")
+    (test/assert-true (regex/match? #"^\d{4}-\d{2}-\d{2}T" (first lines)))))
+
+(define (json-appender-emits-json-lines)
+  (reset!)
+  (when (file/exists? json-log-path) (file/delete json-log-path))
+  (log/set-appenders! {:json (log/json-appender json-log-path)})
+  (log/error! "kaboom" {:code 500})
+  (log/info! "fine")
+  (let* ((lines   (file/read-lines json-log-path))
+         (decoded (map json/decode lines)))
+    (test/assert-equal 2 (length decoded))
+    (test/assert-equal "error" (get (first decoded) :level))
+    (test/assert-equal "kaboom" (get (first decoded) :message))
+    (test/assert-equal 500 (map/get-in (first decoded) (list :context :code)))
+    (test/assert-equal "fine" (get (cadr decoded) :message))))
+
+;; ---------------------------------------------------------------------------
+
+(test/run!
+  event-shape
+  context-defaults-to-empty-map
+  all-level-fns-tag-their-level
+  level-filtering-drops-below-minimum
+  set-level-returns-and-reports
+  set-level-rejects-unknown
+  log!-rejects-unknown-level
+  with-context-merges
+  with-context-call-site-wins
+  with-context-nests-and-restores
+  with-context-returns-thunk-value
+  with-context-restores-on-error
+  add-and-remove-appenders
+  set-appenders-replaces-registry
+  set-appenders-rejects-non-map
+  format-line-default-format
+  format-line-no-context
+  file-appender-appends-lines
+  json-appender-emits-json-lines)

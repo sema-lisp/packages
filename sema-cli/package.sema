@@ -1,0 +1,300 @@
+;; sema-cli — CLI argument parsing with flags, options, and subcommands
+
+(module sema-cli
+  (export cli/args
+          cli/parse
+          cli/help
+          cli/parse!
+          cli/dispatch)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private helpers
+  ;; -------------------------------------------------------------------------
+
+  ;; Find the spec entry whose :name or :short matches `name`.
+  (define (find-opt spec name)
+    (list/find
+      (fn (s)
+        (or (equal? (get s :name) name)
+            (equal? (get s :short) name)))
+      spec))
+
+  (define (bool-opt? opt)
+    (equal? (get opt :type) :bool))
+
+  ;; The result-map key for an option is always its long :name.
+  (define (opt-key opt)
+    (string->keyword (get opt :name)))
+
+  ;; Coerce a raw string value according to the option's :type.
+  (define (coerce opt raw)
+    (let ((typ  (get opt :type :string))
+          (name (get opt :name)))
+      (cond
+        ((equal? typ :int)
+          (let ((n (try (string->number raw) (catch e nil))))
+            (when (or (nil? n) (not (integer? n)))
+              (error (format "cli/parse: option --~a expects an integer — got '~a'" name raw)))
+            n))
+        ((equal? typ :float)
+          (let ((n (try (string->number raw) (catch e nil))))
+            (when (nil? n)
+              (error (format "cli/parse: option --~a expects a number — got '~a'" name raw)))
+            n))
+        ((equal? typ :bool) #t)
+        (#t raw))))
+
+  ;; Seed the result map: bools default to #f (or their :default), other
+  ;; options only appear when they have an explicit :default.
+  (define (defaults spec)
+    (foldl
+      (fn (acc s)
+        (let ((key (string->keyword (get s :name))))
+          (if (equal? (get s :type) :bool)
+            (assoc acc key (get s :default #f))
+            (let ((d (get s :default)))
+              (if (nil? d) acc (assoc acc key d))))))
+      {}
+      spec))
+
+  ;; Only options marked {:required #t} must be present after parsing.
+  (define (validate spec result)
+    (for-each
+      (fn (s)
+        (when (and (get s :required #f)
+                   (nil? (get result (string->keyword (get s :name)))))
+          (error (format "cli/parse: missing required option --~a" (get s :name)))))
+      spec))
+
+  ;; "abc" -> ("a" "b" "c")
+  (define (split-chars s)
+    (map (fn (i) (substring s i (+ i 1)))
+         (range (string-length s))))
+
+  ;; #t when every character of a combined short group (-abc) is the short
+  ;; name of a boolean option.
+  (define (all-bool-shorts? spec chars)
+    (every
+      (fn (c)
+        (let ((o (find-opt spec c)))
+          (and (not (nil? o)) (bool-opt? o))))
+      chars))
+
+  ;; -------------------------------------------------------------------------
+  ;; cli/args
+  ;; -------------------------------------------------------------------------
+
+  (define (cli/args)
+    "Return the script's own arguments: (sys/args) minus the interpreter,
+script path, and a leading \"--\" (as in: sema script.sema -- <args>)."
+    (let* ((argv (sys/args))
+           (tail (if (>= (length argv) 2) (drop 2 argv) (list))))
+      (if (and (not (null? tail)) (equal? (first tail) "--"))
+        (rest tail)
+        tail)))
+
+  ;; -------------------------------------------------------------------------
+  ;; cli/parse
+  ;; -------------------------------------------------------------------------
+
+  (define (cli/parse spec args)
+    "Parse argument strings against a spec; returns a map with :args for positionals.
+Spec entries: {:name :short :type (:string/:int/:float/:bool) :default :required :help}."
+    (let loop ((remaining args)
+               (result (defaults spec))
+               (positional (list))
+               (stop #f))
+      (if (null? remaining)
+        (let ((final (assoc result :args (reverse positional))))
+          (validate spec final)
+          final)
+        (let ((arg (car remaining))
+              (rest-args (cdr remaining)))
+          (cond
+            ;; After --, everything is positional
+            (stop
+              (loop rest-args result (cons arg positional) #t))
+            ;; "--" stops option parsing
+            ((equal? arg "--")
+              (loop rest-args result positional #t))
+            ;; Long option: --name=value
+            ((and (string/starts-with? arg "--")
+                  (string/contains? arg "="))
+              (let* ((without (substring arg 2 (string-length arg)))
+                     (idx     (string/index-of without "="))
+                     (name    (substring without 0 idx))
+                     (val     (substring without (+ idx 1) (string-length without)))
+                     (opt     (find-opt spec name)))
+                (when (nil? opt)
+                  (error (format "cli/parse: unknown option --~a" name)))
+                (loop rest-args
+                      (assoc result (opt-key opt) (coerce opt val))
+                      positional #f)))
+            ;; Long option: --name [value]
+            ((string/starts-with? arg "--")
+              (let* ((name (substring arg 2 (string-length arg)))
+                     (opt  (find-opt spec name)))
+                (when (nil? opt)
+                  (error (format "cli/parse: unknown option --~a" name)))
+                (if (bool-opt? opt)
+                  (loop rest-args
+                        (assoc result (opt-key opt) #t)
+                        positional #f)
+                  (begin
+                    (when (null? rest-args)
+                      (error (format "cli/parse: option --~a requires a value" name)))
+                    (loop (cdr rest-args)
+                          (assoc result (opt-key opt)
+                                 (coerce opt (car rest-args)))
+                          positional #f)))))
+            ;; Short option(s): -x [value], combined -abc, or a negative number
+            ((and (string/starts-with? arg "-")
+                  (> (string-length arg) 1))
+              (let* ((flag (substring arg 1 (string-length arg)))
+                     (opt  (find-opt spec flag)))
+                (cond
+                  ;; Exact match on a short (or long) name
+                  ((not (nil? opt))
+                    (if (bool-opt? opt)
+                      (loop rest-args
+                            (assoc result (opt-key opt) #t)
+                            positional #f)
+                      (begin
+                        (when (null? rest-args)
+                          (error (format "cli/parse: option -~a requires a value" flag)))
+                        (loop (cdr rest-args)
+                              (assoc result (opt-key opt)
+                                     (coerce opt (car rest-args)))
+                              positional #f))))
+                  ;; Negative number that matches no option → positional
+                  ((string/number? arg)
+                    (loop rest-args result (cons arg positional) #f))
+                  ;; Combined boolean short flags: -abc == -a -b -c
+                  ((and (> (string-length flag) 1)
+                        (all-bool-shorts? spec (split-chars flag)))
+                    (loop rest-args
+                          (foldl
+                            (fn (acc c) (assoc acc (opt-key (find-opt spec c)) #t))
+                            result
+                            (split-chars flag))
+                          positional #f))
+                  (#t
+                    (error (format "cli/parse: unknown option -~a" flag))))))
+            ;; Positional argument
+            (#t
+              (loop rest-args result (cons arg positional) #f)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; cli/help
+  ;; -------------------------------------------------------------------------
+
+  (define (cli/help spec program-name description)
+    "Generate formatted help text from a spec."
+    (let* ((header (format "~a — ~a\n\nUsage: ~a [options] [args...]\n\nOptions:\n"
+                           program-name description program-name))
+           (lines
+             (map
+               (fn (s)
+                 (let* ((name  (get s :name))
+                        (short (get s :short))
+                        (help  (get s :help ""))
+                        (typ   (get s :type :string))
+                        (def   (get s :default))
+                        (flag  (if short
+                                 (format "  -~a, --~a" short name)
+                                 (format "      --~a" name)))
+                        (tstr  (cond
+                                 ((equal? typ :bool)  "")
+                                 ((equal? typ :int)   " <int>")
+                                 ((equal? typ :float) " <float>")
+                                 (#t                  " <str>")))
+                        (rstr  (if (get s :required #f) " (required)" ""))
+                        (dstr  (if (and (not (nil? def)) (not (equal? typ :bool)))
+                                 (format " (default: ~a)" def)
+                                 "")))
+                   (format "~a~a  ~a~a~a" flag tstr help rstr dstr)))
+               spec))
+           (help-line "  -h, --help        Show this help message"))
+      (string-append header (string/join (append lines (list help-line)) "\n") "\n")))
+
+  ;; -------------------------------------------------------------------------
+  ;; cli/parse! — parse with auto --help and error handling
+  ;; -------------------------------------------------------------------------
+
+  (define (cli/parse! spec args program-name description)
+    "Parse args; print help and exit 0 on --help/-h; print error and exit 1 on bad input."
+    (when (or (any (fn (a) (equal? a "--help")) args)
+              (any (fn (a) (equal? a "-h")) args))
+      (println (cli/help spec program-name description))
+      (exit 0))
+    (try
+      (cli/parse spec args)
+      (catch e
+        (begin
+          (println-error (format "Error: ~a" (get e :message (str e))))
+          (println-error (format "Run '~a --help' for usage." program-name))
+          (exit 1)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; cli/dispatch — subcommands
+  ;; -------------------------------------------------------------------------
+
+  (define (find-command commands name)
+    (list/find (fn (c) (equal? (get c :name) name)) commands))
+
+  ;; Overview help listing every subcommand.
+  (define (dispatch-help commands program description)
+    (let* ((width (apply max 0 (map (fn (c) (string-length (get c :name))) commands)))
+           (lines (map (fn (c)
+                         (format "  ~a  ~a"
+                                 (string/pad-right (get c :name) width)
+                                 (get c :help "")))
+                       commands)))
+      (string-append
+        (format "~a — ~a\n\nUsage: ~a <command> [options]\n\nCommands:\n"
+                program description program)
+        (string/join lines "\n")
+        (format "\n\nRun '~a help <command>' for command options." program))))
+
+  ;; Help text for one subcommand.
+  (define (command-help cmd program)
+    (cli/help (get cmd :spec (list))
+              (format "~a ~a" program (get cmd :name))
+              (get cmd :help "")))
+
+  (define (cli/dispatch commands args . opts)
+    "Dispatch args to a subcommand and return the handler's result.
+Commands are {:name :help :spec :run}; :run receives the parsed options map.
+With no args, 'help', or '--help', prints help and returns nil.
+Options map: :program (default \"program\"), :description (default \"\")."
+    (let* ((o           (if (null? opts) {} (first opts)))
+           (program     (get o :program "program"))
+           (description (get o :description "")))
+      (cond
+        ;; No args / help / --help / -h → overview or per-command help
+        ((or (null? args)
+             (equal? (first args) "help")
+             (equal? (first args) "--help")
+             (equal? (first args) "-h"))
+          (let ((target (if (or (null? args) (null? (rest args)))
+                          nil
+                          (first (rest args)))))
+            (if (nil? target)
+              (println (dispatch-help commands program description))
+              (let ((cmd (find-command commands target)))
+                (when (nil? cmd)
+                  (error (format "cli/dispatch: unknown command '~a' — run '~a help' for a list"
+                                 target program)))
+                (println (command-help cmd program))))
+            nil))
+        (#t
+          (let* ((name (first args))
+                 (cmd  (find-command commands name)))
+            (when (nil? cmd)
+              (error (format "cli/dispatch: unknown command '~a' — run '~a help' for a list"
+                             name program)))
+            (let ((sub-args (rest args)))
+              (if (any (fn (a) (equal? a "--help")) sub-args)
+                (begin (println (command-help cmd program)) nil)
+                ((get cmd :run)
+                 (cli/parse (get cmd :spec (list)) sub-args))))))))))

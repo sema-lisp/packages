@@ -1,0 +1,116 @@
+;; Tests for sema-exa — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Everything up to the live section runs offline. Live tests hit api.exa.ai
+;; and only run when EXA_API_KEY is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Run a thunk expected to error; return the error message string.
+(define (error-message thunk)
+  (try
+    (begin (thunk) "<no error raised>")
+    (catch e (if (map? e) (get e :message) (str e)))))
+
+;; ---------------------------------------------------------------------------
+;; exa/client
+;; ---------------------------------------------------------------------------
+
+(define (client-with-explicit-key)
+  (let ((c (exa/client {:api-key "sk-test"})))
+    (test/assert-equal "sk-test" (:api-key c))
+    (test/assert-equal "https://api.exa.ai" (:base-url c))))
+
+(define (client-custom-base-url)
+  (let ((c (exa/client {:api-key "k" :base-url "https://proxy.example.com"})))
+    (test/assert-equal "https://proxy.example.com" (:base-url c))))
+
+(define (client-without-key-errors)
+  (if (nil? (env "EXA_API_KEY"))
+    (let ((msg (error-message (fn () (exa/client)))))
+      (test/assert-contains msg "EXA_API_KEY"))
+    (begin
+      (println "  (skipping no-key assertion — EXA_API_KEY is set)")
+      (test/assert-true #t))))
+
+;; ---------------------------------------------------------------------------
+;; input validation (fails before any network I/O)
+;; ---------------------------------------------------------------------------
+
+(define offline-client (exa/client {:api-key "sk-test"}))
+
+(define (search-rejects-empty-query)
+  (test/assert-contains
+    (error-message (fn () (exa/search offline-client "")))
+    "non-empty string"))
+
+(define (search-rejects-non-string-query)
+  (test/assert-throws (fn () (exa/search offline-client 42))))
+
+(define (get-contents-rejects-empty-list)
+  (test/assert-throws (fn () (exa/get-contents offline-client (list)))))
+
+(define (get-contents-rejects-non-list)
+  (test/assert-throws (fn () (exa/get-contents offline-client "https://x.com"))))
+
+(define (find-similar-rejects-empty-url)
+  (test/assert-contains
+    (error-message (fn () (exa/find-similar offline-client "")))
+    "URL"))
+
+;; ---------------------------------------------------------------------------
+;; request plumbing (unreachable host → network error raised, no hang)
+;; ---------------------------------------------------------------------------
+
+(define (request-raises-on-unreachable-host)
+  (let ((c (exa/client {:api-key "k" :base-url "http://127.0.0.1:9"})))
+    (test/assert-throws (fn () (exa/search c "hello")))))
+
+;; ---------------------------------------------------------------------------
+;; Live tests — only when EXA_API_KEY is set
+;; ---------------------------------------------------------------------------
+
+(define (live-search-returns-results)
+  (let* ((c (exa/client))
+         (r (exa/search c "latest research in language models"
+                        {:num-results 2})))
+    (test/assert-true (list? (get r :results)))))
+
+(define (live-find-similar-returns-results)
+  (let* ((c (exa/client))
+         (r (exa/find-similar c "https://arxiv.org" {:num-results 2})))
+    (test/assert-true (list? (get r :results)))))
+
+(define (live-bad-key-error-shape)
+  (let ((msg (error-message
+               (fn () (exa/search (exa/client {:api-key "sk-invalid-key"})
+                                  "hello")))))
+    (test/assert-contains msg "POST")
+    (test/assert-contains msg "/search")))
+
+;; ---------------------------------------------------------------------------
+;; Runner
+;; ---------------------------------------------------------------------------
+
+(define offline-tests
+  (list client-with-explicit-key
+        client-custom-base-url
+        client-without-key-errors
+        search-rejects-empty-query
+        search-rejects-non-string-query
+        get-contents-rejects-empty-list
+        get-contents-rejects-non-list
+        find-similar-rejects-empty-url
+        request-raises-on-unreachable-host))
+
+(define live-tests
+  (if (nil? (env "EXA_API_KEY"))
+    (begin
+      (println "skipping live tests (EXA_API_KEY not set)")
+      (list))
+    (list live-search-returns-results
+          live-find-similar-returns-results
+          live-bad-key-error-shape)))
+
+(apply test/run! (append offline-tests live-tests))

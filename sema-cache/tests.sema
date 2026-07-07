@@ -1,0 +1,319 @@
+;; Tests for sema-cache — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; All tests are deterministic: :clock-fn is a manually advanced counter,
+;; so TTL expiry and eviction order are exact, not timing-dependent.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; ---- test doubles -------------------------------------------------------
+
+;; Manually advanced clock: {:now (fn () ms) :advance! (fn (ms) ...)}.
+(define (make-clock)
+  (let ((t 0))
+    {:now      (fn () t)
+     :advance! (fn (ms) (set! t (+ t ms)))}))
+
+;; Thunk that returns value and counts its calls: {:thunk fn :calls fn}.
+(define (make-counted value)
+  (let ((calls 0))
+    {:thunk (fn () (set! calls (+ calls 1)) value)
+     :calls (fn () calls)}))
+
+;; ---- get / put! / defaults ----------------------------------------------
+
+(define (get-miss-returns-nil-or-default)
+  (let ((c (cache/new)))
+    (test/assert-equal nil (cache/get c :absent))
+    (test/assert-equal :fallback (cache/get c :absent :fallback))))
+
+(define (put-get-roundtrip)
+  (let ((c (cache/new)))
+    (cache/put! c :a 1)
+    (cache/put! c "s" (list 1 2))
+    (cache/put! c (list :compound "key") {:x 1})
+    (test/assert-equal 1 (cache/get c :a))
+    (test/assert-equal (list 1 2) (cache/get c "s"))
+    (test/assert-equal {:x 1} (cache/get c (list :compound "key")))))
+
+(define (overwrite-updates-value-without-eviction)
+  (let ((c (cache/new {:max-size 2})))
+    (cache/put! c :a 1)
+    (cache/put! c :b 2)
+    (cache/put! c :a 99)
+    (test/assert-equal 99 (cache/get c :a))
+    (test/assert-equal 2 (cache/get c :b))
+    (test/assert-equal 0 (get (cache/stats c) :evictions))))
+
+;; ---- TTL ------------------------------------------------------------------
+
+(define (ttl-expires-exactly-at-boundary)
+  (let* ((clk (make-clock))
+         (c   (cache/new {:ttl-ms 100 :clock-fn (get clk :now)})))
+    (cache/put! c :k :v)
+    ((get clk :advance!) 99)
+    (test/assert-equal :v (cache/get c :k))
+    ((get clk :advance!) 1)
+    ;; elapsed == ttl-ms: expired, evicted lazily, counted as a miss
+    (test/assert-equal nil (cache/get c :k))
+    (test/assert-equal {:evictions 1 :hits 1 :misses 1 :size 0}
+                       (cache/stats c))))
+
+(define (ttl-expired-entry-recomputed-by-get-or)
+  (let* ((clk (make-clock))
+         (c   (cache/new {:ttl-ms 50 :clock-fn (get clk :now)}))
+         (t   (make-counted :fresh)))
+    (test/assert-equal :fresh (cache/get-or c :k (get t :thunk)))
+    (test/assert-equal :fresh (cache/get-or c :k (get t :thunk)))
+    (test/assert-equal 1 ((get t :calls)))
+    ((get clk :advance!) 50)
+    (test/assert-equal :fresh (cache/get-or c :k (get t :thunk)))
+    (test/assert-equal 2 ((get t :calls)))))
+
+;; ---- LRU / FIFO eviction ---------------------------------------------------
+
+(define (lru-evicts-least-recently-used)
+  (let ((c (cache/new {:max-size 2})))
+    (cache/put! c :a 1)
+    (cache/put! c :b 2)
+    (cache/get c :a)          ; touch :a — :b is now least recently used
+    (cache/put! c :c 3)
+    (test/assert-false (cache/contains? c :b))
+    (test/assert-true (cache/contains? c :a))
+    (test/assert-true (cache/contains? c :c))
+    (test/assert-equal 1 (get (cache/stats c) :evictions))))
+
+(define (lru-interleaved-gets-and-puts)
+  (let ((c (cache/new {:max-size 3})))
+    (cache/put! c :a 1)
+    (cache/put! c :b 2)
+    (cache/put! c :c 3)
+    (cache/get c :a)          ; recency now b < c < a
+    (cache/get c :b)          ; recency now c < a < b
+    (cache/put! c :d 4)       ; evicts :c exactly
+    (test/assert-false (cache/contains? c :c))
+    (test/assert-true (cache/contains? c :a))
+    (test/assert-true (cache/contains? c :b))
+    (test/assert-true (cache/contains? c :d))))
+
+(define (contains?-does-not-bump-recency)
+  (let ((c (cache/new {:max-size 2})))
+    (cache/put! c :a 1)
+    (cache/put! c :b 2)
+    (cache/contains? c :a)    ; non-touching — :a stays least recently used
+    (cache/put! c :c 3)
+    (test/assert-false (cache/contains? c :a))
+    (test/assert-true (cache/contains? c :b))))
+
+(define (fifo-ignores-touches)
+  (let ((c (cache/new {:max-size 2 :policy :fifo})))
+    (cache/put! c :a 1)
+    (cache/put! c :b 2)
+    (cache/get c :a)
+    (cache/get c :a)          ; touches don't move :a to the back
+    (cache/put! c :c 3)
+    (test/assert-false (cache/contains? c :a))
+    (test/assert-true (cache/contains? c :b))
+    (test/assert-true (cache/contains? c :c))))
+
+(define (max-size-boundary)
+  (let ((c (cache/new {:max-size 2})))
+    (cache/put! c :a 1)
+    (cache/put! c :b 2)
+    (test/assert-equal {:evictions 0 :hits 0 :misses 0 :size 2}
+                       (cache/stats c))
+    (cache/put! c :c 3)
+    (test/assert-equal 2 (get (cache/stats c) :size))
+    (test/assert-equal 1 (get (cache/stats c) :evictions))))
+
+(define (rejects-unknown-policy-and-zero-max-size)
+  (test/assert-throws (fn () (cache/new {:policy :random})))
+  (test/assert-throws (fn () (cache/new {:max-size 0}))))
+
+;; ---- get-or ---------------------------------------------------------------
+
+(define (get-or-runs-thunk-once)
+  (let ((c (cache/new))
+        (t (make-counted 42)))
+    (test/assert-equal 42 (cache/get-or c :k (get t :thunk)))
+    (test/assert-equal 42 (cache/get-or c :k (get t :thunk)))
+    (test/assert-equal 42 (cache/get-or c :k (get t :thunk)))
+    (test/assert-equal 1 ((get t :calls)))))
+
+(define (get-or-caches-nil-values)
+  (let ((c (cache/new))
+        (t (make-counted nil)))
+    (test/assert-equal nil (cache/get-or c :k (get t :thunk)))
+    ;; cached nil is a hit — the thunk must not run again
+    (test/assert-equal nil (cache/get-or c :k (get t :thunk)))
+    (test/assert-equal 1 ((get t :calls)))
+    (test/assert-true (cache/contains? c :k))))
+
+;; ---- evict! / clear! --------------------------------------------------------
+
+(define (evict-removes-and-reports-presence)
+  (let ((c (cache/new)))
+    (cache/put! c :a 1)
+    (test/assert-true (cache/evict! c :a))
+    (test/assert-false (cache/evict! c :a))
+    (test/assert-false (cache/contains? c :a))
+    ;; manual eviction doesn't count in :evictions
+    (test/assert-equal 0 (get (cache/stats c) :evictions))))
+
+(define (clear-empties-but-keeps-counters)
+  (let ((c (cache/new)))
+    (cache/put! c :a 1)
+    (cache/get c :a)
+    (cache/get c :missing)
+    (cache/clear! c)
+    (test/assert-equal {:evictions 0 :hits 1 :misses 1 :size 0}
+                       (cache/stats c))
+    (test/assert-equal nil (cache/get c :a))))
+
+;; ---- stats -------------------------------------------------------------------
+
+(define (stats-counts-hits-misses-evictions)
+  (let ((c (cache/new {:max-size 1})))
+    (cache/get c :a)          ; miss
+    (cache/put! c :a 1)
+    (cache/get c :a)          ; hit
+    (cache/get c :a)          ; hit
+    (cache/put! c :b 2)       ; evicts :a
+    (cache/get c :a)          ; miss
+    (test/assert-equal {:evictions 1 :hits 2 :misses 2 :size 1}
+                       (cache/stats c))))
+
+;; ---- memoize ------------------------------------------------------------------
+
+;; Counting two-arg adder: {:fn (fn (a b) sum) :calls (fn () n)}.
+(define (make-counted-add)
+  (let ((calls 0))
+    {:fn    (fn (a b) (set! calls (+ calls 1)) (+ a b))
+     :calls (fn () calls)}))
+
+(define (memoize-multi-arg-distinct-keys)
+  (let* ((add (make-counted-add))
+         (m   (cache/memoize (get add :fn))))
+    (test/assert-equal 3 (m 1 2))
+    (test/assert-equal 3 (m 1 2))
+    (test/assert-equal 1 ((get add :calls)))
+    ;; (2 1) is a distinct key from (1 2)
+    (test/assert-equal 3 (m 2 1))
+    (test/assert-equal 2 ((get add :calls)))
+    (test/assert-equal 7 (m 3 4))
+    (test/assert-equal 3 ((get add :calls)))))
+
+(define (memoize-exposes-stats-via-cache-option)
+  (let* ((c (cache/new {:max-size 8}))
+         (m (cache/memoize (fn (x) (* x x)) {:cache c})))
+    (m 3)
+    (m 3)
+    (m 4)
+    (test/assert-equal {:evictions 0 :hits 1 :misses 2 :size 2}
+                       (cache/stats c))))
+
+(define (memoize-respects-cache-options)
+  (let* ((clk (make-clock))
+         (t   (make-counted :v))
+         (m   (cache/memoize (get t :thunk)
+                             {:ttl-ms 10 :clock-fn (get clk :now)})))
+    (m)
+    (m)
+    (test/assert-equal 1 ((get t :calls)))
+    ((get clk :advance!) 10)
+    (m)
+    (test/assert-equal 2 ((get t :calls)))))
+
+;; ---- kv-backed cache ------------------------------------------------------------
+
+(define kv-test-path "tmp-sema-cache-test.json")
+
+(define (with-clean-kv-file thunk)
+  (when (file/exists? kv-test-path) (file/delete kv-test-path))
+  (try (begin (thunk) nil)
+    (catch e
+      (when (file/exists? kv-test-path) (file/delete kv-test-path))
+      (error (get e :message))))
+  (when (file/exists? kv-test-path) (file/delete kv-test-path)))
+
+(define (kv-roundtrip-and-persistence)
+  (with-clean-kv-file
+    (fn ()
+      (let ((c (cache/kv-cache "cache-test-a" kv-test-path)))
+        (cache/put! c "user" {:name "Ada" :tags (list "dev")})
+        (test/assert-equal {:name "Ada" :tags (list "dev")} (cache/get c "user"))
+        ;; a second open of the same file sees the persisted entry
+        (let ((c2 (cache/kv-cache "cache-test-b" kv-test-path)))
+          (test/assert-equal {:name "Ada" :tags (list "dev")} (cache/get c2 "user"))
+          (test/assert-true (cache/contains? c2 "user")))))))
+
+(define (kv-ttl-expiry)
+  (with-clean-kv-file
+    (fn ()
+      (let* ((clk (make-clock))
+             (c   (cache/kv-cache "cache-test-ttl" kv-test-path
+                                  {:ttl-ms 100 :clock-fn (get clk :now)})))
+        (cache/put! c "k" 1)
+        ((get clk :advance!) 99)
+        (test/assert-equal 1 (cache/get c "k"))
+        ((get clk :advance!) 1)
+        (test/assert-equal nil (cache/get c "k"))
+        (test/assert-equal {:evictions 1 :hits 1 :misses 1 :size 0}
+                           (cache/stats c))))))
+
+(define (kv-evict-clear-and-get-or)
+  (with-clean-kv-file
+    (fn ()
+      (let ((c (cache/kv-cache "cache-test-ops" kv-test-path))
+            (t (make-counted 42)))
+        (test/assert-equal 42 (cache/get-or c "k" (get t :thunk)))
+        (test/assert-equal 42 (cache/get-or c "k" (get t :thunk)))
+        (test/assert-equal 1 ((get t :calls)))
+        (test/assert-true (cache/evict! c "k"))
+        (test/assert-false (cache/evict! c "k"))
+        (cache/put! c "a" 1)
+        (cache/put! c "b" 2)
+        (cache/clear! c)
+        (test/assert-equal 0 (get (cache/stats c) :size))))))
+
+(define (kv-rejects-non-string-keys)
+  (with-clean-kv-file
+    (fn ()
+      (let ((c (cache/kv-cache "cache-test-keys" kv-test-path)))
+        (test/assert-throws (fn () (cache/put! c :kw 1)))
+        (test/assert-throws (fn () (cache/get c (list 1 2))))))))
+
+(define (kv-json-roundtrip-limitation)
+  (with-clean-kv-file
+    (fn ()
+      (let ((c (cache/kv-cache "cache-test-json" kv-test-path)))
+        ;; documented limitation: keyword values come back as strings
+        (cache/put! c "k" :keyword)
+        (test/assert-equal "keyword" (cache/get c "k"))))))
+
+(test/run!
+  get-miss-returns-nil-or-default
+  put-get-roundtrip
+  overwrite-updates-value-without-eviction
+  ttl-expires-exactly-at-boundary
+  ttl-expired-entry-recomputed-by-get-or
+  lru-evicts-least-recently-used
+  lru-interleaved-gets-and-puts
+  contains?-does-not-bump-recency
+  fifo-ignores-touches
+  max-size-boundary
+  rejects-unknown-policy-and-zero-max-size
+  get-or-runs-thunk-once
+  get-or-caches-nil-values
+  evict-removes-and-reports-presence
+  clear-empties-but-keeps-counters
+  stats-counts-hits-misses-evictions
+  memoize-multi-arg-distinct-keys
+  memoize-exposes-stats-via-cache-option
+  memoize-respects-cache-options
+  kv-roundtrip-and-persistence
+  kv-ttl-expiry
+  kv-evict-clear-and-get-or
+  kv-rejects-non-string-keys
+  kv-json-roundtrip-limitation)

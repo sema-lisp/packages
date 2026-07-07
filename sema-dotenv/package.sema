@@ -1,0 +1,116 @@
+;; sema-dotenv — parse .env files and load them into the process environment
+
+(module sema-dotenv
+  (export dotenv/parse
+          dotenv/read
+          dotenv/load
+          dotenv/load-if-exists
+          dotenv/get
+          dotenv/require)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private helpers
+  ;; -------------------------------------------------------------------------
+
+  ;; The UTF-8 byte-order mark as a one-character string.
+  (define bom (char->string (integer->char 65279)))
+
+  ;; Strip a leading UTF-8 BOM so it doesn't glue onto the first key.
+  (define (strip-bom s)
+    (if (string/starts-with? s bom)
+      (substring s 1 (string-length s))
+      s))
+
+  ;; Strip an inline " #..." comment from an unquoted value, then trim.
+  ;; A # with no whitespace before it is part of the value (KEY=abc#def).
+  (define (strip-inline-comment s)
+    (let ((idx (string/index-of s " #")))
+      (if (nil? idx)
+        s
+        (string/trim (substring s 0 idx)))))
+
+  ;; Parse the raw text after "=" into a value string.
+  ;; - "quoted" / 'quoted': contents kept verbatim (no escape processing,
+  ;;   # inside quotes is literal); anything after the closing quote —
+  ;;   typically a trailing comment — is ignored.
+  ;; - unquoted: trimmed, inline " #" comments stripped. A # separated from
+  ;;   the = by whitespace starts a comment (KEY= # note → ""), but a #
+  ;;   directly after = is the value (COLOR=#ff0000).
+  (define (parse-value raw)
+    (let ((v (string/trim raw)))
+      (cond
+        ((= v "") "")
+        ((or (string/starts-with? v "\"") (string/starts-with? v "'"))
+         (let* ((quote-ch (substring v 0 1))
+                (body (substring v 1 (string-length v)))
+                (close (string/index-of body quote-ch)))
+           (if (nil? close)
+             (strip-inline-comment v)   ; unterminated quote: treat as literal
+             (substring body 0 close))))
+        ((and (string/starts-with? v "#")
+              (not (string/starts-with? raw "#")))
+         "")
+        (#t (strip-inline-comment v)))))
+
+  ;; Parse one line into (key value), or nil for blanks, comments, and
+  ;; lines without "=" or with an empty key.
+  (define (parse-line line)
+    (let ((trimmed (string/trim line)))
+      (if (or (= trimmed "")
+              (string/starts-with? trimmed "#"))
+        nil
+        (let* ((effective (if (string/starts-with? trimmed "export ")
+                            (string/trim (substring trimmed 7 (string-length trimmed)))
+                            trimmed))
+               (eq-pos (string/index-of effective "=")))
+          (if (or (nil? eq-pos) (= eq-pos 0))
+            nil
+            (list (string/trim (substring effective 0 eq-pos))
+                  (parse-value (substring effective (+ eq-pos 1) (string-length effective)))))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Public API
+  ;; -------------------------------------------------------------------------
+
+  (define (dotenv/parse content)
+    "Parse .env file contents into a {\"KEY\" \"value\"} map. Handles comments, export prefixes, quoted values, inline comments, and CRLF line endings; strips a leading UTF-8 BOM; malformed lines are skipped. When a key repeats, the last line wins."
+    (map/from-entries
+      (filter (fn (entry) (not (nil? entry)))
+              (map parse-line (string/lines (strip-bom content))))))
+
+  (define (dotenv/read path)
+    "Read and parse a .env file from disk into a map. Errors if the file does not exist."
+    (dotenv/parse (file/read path)))
+
+  (define (dotenv/load path . opts)
+    "Read a .env file and set its variables in the process environment. Already-set env vars are NOT overridden unless {:override #t} is passed. Returns the full parsed map."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (override (get o :override #f))
+           (vars (dotenv/read path)))
+      (for-each (fn (entry)
+                  (let ((k (first entry))
+                        (v (nth entry 1)))
+                    (when (or override (nil? (env k)))
+                      (sys/set-env k v))))
+                (map/entries vars))
+      vars))
+
+  (define (dotenv/load-if-exists path . opts)
+    "Like dotenv/load, but returns {} instead of erroring when the file does not exist. Accepts the same {:override #t} option."
+    (if (file/exists? path)
+      (apply dotenv/load (cons path opts))
+      (hash-map)))
+
+  (define (dotenv/get key . default)
+    "Get an environment variable, falling back to default (nil when omitted)."
+    (let ((val (env key)))
+      (if (nil? val)
+        (if (null? default) nil (first default))
+        val)))
+
+  (define (dotenv/require . required-keys)
+    "Assert that every listed environment variable is set — errors naming the missing ones."
+    (let ((missing (filter (fn (k) (nil? (env k))) required-keys)))
+      (when (not (null? missing))
+        (error (format "dotenv/require: missing required environment variables: ~a — set them or add them to your .env"
+                       (string/join missing ", ")))))))

@@ -1,0 +1,8 @@
+[package]
+name = "sema-fmt"
+version = "0.1.0"
+description = "Pretty-printing, table formatting, and tree rendering"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

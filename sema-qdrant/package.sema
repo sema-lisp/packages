@@ -1,0 +1,175 @@
+;; sema-qdrant — Qdrant vector database client over its REST API
+;;
+;; A client is a plain map built by (qdrant/client ...) and passed as the first
+;; argument to every call. Qdrant wraps every response in
+;; {:result ... :status "ok" :time ...}; the wrappers here return the :result
+;; payload. Non-2xx statuses raise an error carrying method, path, status, and
+;; Qdrant's own error message. (qdrant/request ...) is the raw escape hatch for
+;; endpoints the wrappers don't cover.
+
+(module sema-qdrant
+  (export qdrant/client
+          qdrant/request
+          qdrant/create-collection!
+          qdrant/upsert!
+          qdrant/search
+          qdrant/delete-collection!)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: percent-encoding for path segments (RFC 3986 unreserved set)
+  ;; -------------------------------------------------------------------------
+
+  (define hex-digits "0123456789ABCDEF")
+
+  (define (hex2 n)
+    (string-append
+      (substring hex-digits (floor (/ n 16)) (+ (floor (/ n 16)) 1))
+      (substring hex-digits (mod n 16) (+ (mod n 16) 1))))
+
+  (define (utf8-bytes cp)
+    (cond
+      ((< cp 128) (list cp))
+      ((< cp 2048)
+       (list (+ 192 (floor (/ cp 64)))
+             (+ 128 (mod cp 64))))
+      ((< cp 65536)
+       (list (+ 224 (floor (/ cp 4096)))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))
+      (#t
+       (list (+ 240 (floor (/ cp 262144)))
+             (+ 128 (mod (floor (/ cp 4096)) 64))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))))
+
+  ;; RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~"
+  (define (unreserved? cp)
+    (or (and (>= cp 48) (<= cp 57))
+        (and (>= cp 65) (<= cp 90))
+        (and (>= cp 97) (<= cp 122))
+        (= cp 45) (= cp 46) (= cp 95) (= cp 126)))
+
+  (define (percent-encode s)
+    (string/join
+      (map (fn (cp)
+             (if (unreserved? cp)
+               (string/from-codepoints (list cp))
+               (string/join
+                 (map (fn (b) (string-append "%" (hex2 b))) (utf8-bytes cp))
+                 "")))
+           (string/codepoints s))
+      ""))
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (qdrant/client . opts)
+    "Build a Qdrant client map. Options: :url (required — your cluster URL, e.g. \"https://xyz.qdrant.io\"), :api-key (default: QDRANT_API_KEY env var), :timeout in ms (default 30000). Errors if the URL or key is missing."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (url (get o :url))
+           (key (or (get o :api-key) (env "QDRANT_API_KEY"))))
+      (when (or (nil? url) (and (string? url) (string/empty? (string/trim url))))
+        (error "qdrant/client: no url — pass {:url \"https://xyz.qdrant.io\"} with your cluster URL"))
+      (when (nil? key)
+        (error "qdrant/client: no api key — pass {:api-key \"...\"} or set the QDRANT_API_KEY environment variable"))
+      {:url (string/chop-end url "/")
+       :api-key key
+       :timeout (get o :timeout 30000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: request plumbing
+  ;; -------------------------------------------------------------------------
+
+  (define (client-headers client)
+    {"api-key" (:api-key client)
+     "Content-Type" "application/json"})
+
+  (define (build-url client path)
+    (string-append (:url client) (string/ensure-start path "/")))
+
+  ;; Qdrant errors look like {:status {:error "..."} :time ...}.
+  (define (api-error-message body)
+    (let ((decoded (try (json/decode body) (catch e nil))))
+      (if (map? decoded)
+        (let ((status (get decoded :status)))
+          (cond
+            ((and (map? status) (contains? status :error)) (get status :error))
+            ((string? status) status)
+            (#t (string/take (string/trim body) 200))))
+        (string/take (string/trim (or body "")) 200))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (string/empty? (string/trim body)))
+      {}
+      (json/decode body)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Escape hatch
+  ;; -------------------------------------------------------------------------
+
+  (define (qdrant/request client method path body)
+    "Make a raw Qdrant request. method is \"GET\"/\"PUT\"/\"POST\"/\"DELETE\", path an API path (\"/collections/x/points\") which may include a query string. body is a map (sent as JSON) or nil. Returns the full decoded response map ({:result ... :status ... :time ...}); raises on non-2xx."
+    (let* ((url (build-url client path))
+           (opts {:headers (client-headers client) :timeout (:timeout client)})
+           (resp (if (nil? body)
+                   (http/request method url opts)
+                   (http/request method url opts body)))
+           (status (:status resp)))
+      (if (and (>= status 200) (< status 300))
+        (decode-body (:body resp))
+        (error (format "qdrant: ~a ~a → ~a: ~a"
+                       method path status (api-error-message (:body resp)))))))
+
+  (define (result client method path body)
+    (get (qdrant/request client method path body) :result))
+
+  ;; -------------------------------------------------------------------------
+  ;; Collections
+  ;; -------------------------------------------------------------------------
+
+  (define (qdrant/create-collection! client name opts)
+    "Create a collection. name is a string; opts must include :size (vector dimensions) and may set :distance (default \"Cosine\"; also \"Euclid\", \"Dot\", \"Manhattan\") and :on-disk (default #f). Returns Qdrant's result (typically #t)."
+    (let ((size (get opts :size)))
+      (when (nil? size)
+        (error "qdrant/create-collection!: missing :size — pass {:size N} with your vector dimensions"))
+      (result client "PUT"
+              (string-append "/collections/" (percent-encode name))
+              {:vectors {:size size
+                         :distance (get opts :distance "Cosine")
+                         :on_disk (get opts :on-disk #f)}})))
+
+  (define (qdrant/delete-collection! client name)
+    "Delete a collection and all its points. Returns Qdrant's result (typically #t)."
+    (result client "DELETE"
+            (string-append "/collections/" (percent-encode name))
+            nil))
+
+  ;; -------------------------------------------------------------------------
+  ;; Points
+  ;; -------------------------------------------------------------------------
+
+  (define (qdrant/upsert! client name points . opts)
+    "Insert or overwrite points in a collection. points is a list of maps, each with :id, :vector, and optional :payload. opts: :wait (default #t, block until applied), :ordering (\"weak\"/\"medium\"/\"strong\"). Returns the operation result ({:operation_id ... :status ...})."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (wait (if (get o :wait #t) "true" "false"))
+           (ordering (get o :ordering))
+           (base (string-append "/collections/" (percent-encode name) "/points?wait=" wait))
+           (path (if (nil? ordering) base (string-append base "&ordering=" ordering))))
+      (result client "PUT" path {:points points})))
+
+  (define (qdrant/search client name vector . opts)
+    "Search a collection for the nearest points to vector (a list of numbers). opts: :limit (default 10), :filter (a Qdrant filter map), :with-payload (default #t), :with-vector (default #f), :offset, :score-threshold. Returns a list of scored points ({:id ... :score ... :payload ...})."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (body0 {:vector vector
+                   :limit (get o :limit 10)
+                   :with_payload (get o :with-payload #t)
+                   :with_vector (get o :with-vector #f)})
+           (body1 (if (contains? o :filter) (assoc body0 :filter (get o :filter)) body0))
+           (body2 (if (contains? o :offset) (assoc body1 :offset (get o :offset)) body1))
+           (body (if (contains? o :score-threshold)
+                   (assoc body2 :score_threshold (get o :score-threshold))
+                   body2)))
+      (result client "POST"
+              (string-append "/collections/" (percent-encode name) "/points/search")
+              body))))

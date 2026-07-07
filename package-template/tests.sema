@@ -1,0 +1,32 @@
+;; Tests for sema-example — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+(define (greet-default)
+  (test/assert-equal "Hello, World!" (example/greet "world")))
+
+(define (greet-options)
+  (test/assert-equal "Hei, Ada?" (example/greet "ada" {:greeting "Hei" :punct "?"})))
+
+(define (greet-rejects-non-string)
+  (test/assert-throws (fn () (example/greet 42))))
+
+(define (greet-all-maps)
+  (test/assert-equal (list "Hello, X!" "Hello, Y!")
+                     (example/greet-all (list "x" "y"))))
+
+(define (shout-uppercases)
+  (test/assert-equal "HELLO, BOB!" (example/shout! "bob")))
+
+(define (shout-rejects-empty)
+  (test/assert-throws (fn () (example/shout! ""))))
+
+(test/run!
+  greet-default
+  greet-options
+  greet-rejects-non-string
+  greet-all-maps
+  shout-uppercases
+  shout-rejects-empty)

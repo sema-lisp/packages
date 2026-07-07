@@ -1,0 +1,8 @@
+[package]
+name = "sema-cli"
+version = "0.1.0"
+description = "CLI argument parsing with flags, options, and subcommands"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

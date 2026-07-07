@@ -1,0 +1,8 @@
+[package]
+name = "sema-cache"
+version = "0.1.0"
+description = "TTL and LRU caching, memoization, and optional persistent kv-backed caches"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

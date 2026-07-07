@@ -1,0 +1,7 @@
+[package]
+name = "sema-tavily"
+version = "0.1.0"
+description = "Search the web and extract page content through the Tavily API with typed errors"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"

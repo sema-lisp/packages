@@ -1,0 +1,269 @@
+;; Tests for sema-url — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; --- url/encode ------------------------------------------------------------
+
+(define (encode-passes-unreserved)
+  (test/assert-equal "AZaz09-._~" (url/encode "AZaz09-._~")))
+
+(define (encode-reserved-ascii)
+  (test/assert-equal "a%20b%2Fc%3Fd%26e%3Df" (url/encode "a b/c?d&e=f")))
+
+(define (encode-utf8-multibyte)
+  ;; é = U+00E9 = UTF-8 C3 A9, € = U+20AC = UTF-8 E2 82 AC
+  (test/assert-equal "%C3%A9" (url/encode "é"))
+  (test/assert-equal "%E2%82%AC" (url/encode "€"))
+  (test/assert-equal "caf%C3%A9" (url/encode "café")))
+
+(define (encode-empty)
+  (test/assert-equal "" (url/encode "")))
+
+;; --- url/decode ------------------------------------------------------------
+
+(define (decode-basics)
+  (test/assert-equal "a b/c" (url/decode "a%20b%2Fc"))
+  (test/assert-equal "a b" (url/decode "a+b")))
+
+(define (decode-utf8-multibyte)
+  (test/assert-equal "café" (url/decode "caf%C3%A9"))
+  (test/assert-equal "€" (url/decode "%E2%82%AC")))
+
+(define (decode-lowercase-hex)
+  (test/assert-equal "café" (url/decode "caf%c3%a9")))
+
+(define (decode-invalid-percent-is-literal)
+  (test/assert-equal "100%" (url/decode "100%"))
+  (test/assert-equal "%zz" (url/decode "%zz"))
+  (test/assert-equal "%a" (url/decode "%a")))
+
+(define (encode-decode-roundtrip)
+  (let ((samples (list "hello world" "a=1&b=2" "æøå èé €" "50% off + tax" "日本語")))
+    (for-each (fn (s) (test/assert-equal s (url/decode (url/encode s))))
+              samples)))
+
+;; --- url/query-parse -------------------------------------------------------
+
+(define (query-parse-basic)
+  (test/assert-equal {"a" "1" "b" "2"} (url/query-parse "a=1&b=2")))
+
+(define (query-parse-decodes)
+  (test/assert-equal {"q" "sema lang"} (url/query-parse "q=sema%20lang"))
+  (test/assert-equal {"q" "a b"} (url/query-parse "q=a+b")))
+
+(define (query-parse-empty-and-nil)
+  (test/assert-equal {} (url/query-parse ""))
+  (test/assert-equal {} (url/query-parse nil)))
+
+(define (query-parse-flag-without-value)
+  (test/assert-equal {"debug" ""} (url/query-parse "debug"))
+  (test/assert-equal {"a" "" "b" "2"} (url/query-parse "a=&b=2")))
+
+(define (query-parse-repeated-key-last-wins)
+  (test/assert-equal {"a" "3"} (url/query-parse "a=1&a=2&a=3")))
+
+(define (query-parse-skips-empty-pairs)
+  (test/assert-equal {"a" "1" "b" "2"} (url/query-parse "a=1&&b=2")))
+
+(define (query-parse-value-with-equals)
+  (test/assert-equal {"expr" "1=2"} (url/query-parse "expr=1=2")))
+
+;; --- url/query-build -------------------------------------------------------
+
+(define (query-build-basic-sorted)
+  (test/assert-equal "a=1&b=2" (url/query-build {"b" "2" "a" "1"})))
+
+(define (query-build-encodes)
+  (test/assert-equal "q=sema%20lang" (url/query-build {"q" "sema lang"})))
+
+(define (query-build-stringifies-numbers)
+  (test/assert-equal "page=1" (url/query-build {"page" 1})))
+
+(define (query-build-empty)
+  (test/assert-equal "" (url/query-build {})))
+
+(define (query-roundtrip)
+  (let ((m {"a" "1" "name" "Ola Nordmann" "sym" "&=?"}))
+    (test/assert-equal m (url/query-parse (url/query-build m)))))
+
+;; --- url/parse -------------------------------------------------------------
+
+(define (parse-full-url)
+  (let ((p (url/parse "https://api.example.com:8080/users?page=1#results")))
+    (test/assert-equal "https" (get p :scheme))
+    (test/assert-equal "api.example.com" (get p :host))
+    (test/assert-equal 8080 (get p :port))
+    (test/assert-equal "/users" (get p :path))
+    (test/assert-equal "page=1" (get p :query))
+    (test/assert-equal "results" (get p :fragment))
+    (test/assert-equal nil (get p :userinfo))))
+
+(define (parse-defaults-path-to-slash)
+  (test/assert-equal "/" (get (url/parse "https://example.com") :path)))
+
+(define (parse-no-scheme)
+  (let ((p (url/parse "example.com/a/b")))
+    (test/assert-equal nil (get p :scheme))
+    (test/assert-equal "example.com" (get p :host))
+    (test/assert-equal "/a/b" (get p :path))))
+
+(define (parse-host-port-no-scheme)
+  (let ((p (url/parse "localhost:3000/api")))
+    (test/assert-equal "localhost" (get p :host))
+    (test/assert-equal 3000 (get p :port))))
+
+(define (parse-userinfo)
+  (let ((p (url/parse "https://user:pass@example.com:8080/x")))
+    (test/assert-equal "user:pass" (get p :userinfo))
+    (test/assert-equal "example.com" (get p :host))
+    (test/assert-equal 8080 (get p :port))))
+
+(define (parse-empty-query-and-fragment)
+  (let ((p (url/parse "https://example.com/?#")))
+    (test/assert-equal "" (get p :query))
+    (test/assert-equal "" (get p :fragment))))
+
+(define (parse-invalid-port-throws)
+  (test/assert-throws (fn () (url/parse "https://example.com:abc/"))))
+
+;; --- url/build -------------------------------------------------------------
+
+(define (build-full)
+  (test/assert-equal "https://user@example.com:8080/x?a=1#top"
+    (url/build {:scheme "https" :userinfo "user" :host "example.com"
+                :port 8080 :path "/x" :query "a=1" :fragment "top"})))
+
+(define (build-minimal)
+  (test/assert-equal "https://example.com/search?q=1"
+    (url/build {:scheme "https" :host "example.com" :path "/search" :query "q=1"})))
+
+(define (parse-build-roundtrip)
+  (let ((urls (list "https://example.com/"
+                    "https://user:pw@example.com:8080/a/b?x=1&y=2#frag"
+                    "http://localhost:3000/api"
+                    "https://example.com/?")))
+    (for-each (fn (u) (test/assert-equal u (url/build (url/parse u))))
+              urls)))
+
+;; --- url/absolute? ---------------------------------------------------------
+
+(define (absolute-predicate)
+  (test/assert-true (url/absolute? "https://example.com"))
+  (test/assert-true (url/absolute? "git+ssh://host/repo"))
+  (test/assert-false (url/absolute? "/a/b"))
+  (test/assert-false (url/absolute? "example.com/a"))
+  (test/assert-false (url/absolute? "//cdn.example.com/x")))
+
+;; --- url/with-query --------------------------------------------------------
+
+(define (with-query-replaces)
+  (test/assert-equal "https://example.com/s?page=2&q=sema"
+    (url/with-query "https://example.com/s?old=1" {"q" "sema" "page" "2"})))
+
+(define (with-query-empty-map-removes)
+  (test/assert-equal "https://example.com/s"
+    (url/with-query "https://example.com/s?old=1" {})))
+
+(define (with-query-keeps-fragment)
+  (test/assert-equal "https://example.com/s?a=1#top"
+    (url/with-query "https://example.com/s#top" {"a" "1"})))
+
+;; --- url/join --------------------------------------------------------------
+
+(define (join-absolute-ref-wins)
+  (test/assert-equal "https://other.com/x"
+    (url/join "https://example.com/a/b" "https://other.com/x")))
+
+(define (join-absolute-path-replaces)
+  (test/assert-equal "https://example.com/c/d"
+    (url/join "https://example.com/a/b" "/c/d")))
+
+(define (join-relative-resolves-against-dir)
+  (test/assert-equal "https://example.com/a/c"
+    (url/join "https://example.com/a/b" "c")))
+
+(define (join-trailing-slash-base)
+  (test/assert-equal "https://example.com/a/b/c"
+    (url/join "https://example.com/a/b/" "c")))
+
+(define (join-dot-segments)
+  (test/assert-equal "https://example.com/a/c"
+    (url/join "https://example.com/a/b/" "../c"))
+  (test/assert-equal "https://example.com/a/b/c"
+    (url/join "https://example.com/a/b/" "./c"))
+  (test/assert-equal "https://example.com/c"
+    (url/join "https://example.com/a/b" "../c")))
+
+(define (join-drops-base-query-and-fragment)
+  (test/assert-equal "https://example.com/a/c"
+    (url/join "https://example.com/a/b?x=1#frag" "c")))
+
+(define (join-keeps-ref-query-and-fragment)
+  (test/assert-equal "https://example.com/a/c?y=2#sec"
+    (url/join "https://example.com/a/b?x=1" "c?y=2#sec")))
+
+(define (join-empty-ref-returns-base)
+  (test/assert-equal "https://example.com/a/b?x=1"
+    (url/join "https://example.com/a/b?x=1" "")))
+
+(define (join-query-only-ref)
+  (test/assert-equal "https://example.com/a/b?y=2"
+    (url/join "https://example.com/a/b?x=1" "?y=2")))
+
+(define (join-protocol-relative)
+  (test/assert-equal "https://cdn.example.com/lib.js"
+    (url/join "https://example.com/page" "//cdn.example.com/lib.js")))
+
+(define (join-preserves-port-and-userinfo)
+  (test/assert-equal "https://u@example.com:8080/x"
+    (url/join "https://u@example.com:8080/a/b" "/x")))
+
+(test/run!
+  encode-passes-unreserved
+  encode-reserved-ascii
+  encode-utf8-multibyte
+  encode-empty
+  decode-basics
+  decode-utf8-multibyte
+  decode-lowercase-hex
+  decode-invalid-percent-is-literal
+  encode-decode-roundtrip
+  query-parse-basic
+  query-parse-decodes
+  query-parse-empty-and-nil
+  query-parse-flag-without-value
+  query-parse-repeated-key-last-wins
+  query-parse-skips-empty-pairs
+  query-parse-value-with-equals
+  query-build-basic-sorted
+  query-build-encodes
+  query-build-stringifies-numbers
+  query-build-empty
+  query-roundtrip
+  parse-full-url
+  parse-defaults-path-to-slash
+  parse-no-scheme
+  parse-host-port-no-scheme
+  parse-userinfo
+  parse-empty-query-and-fragment
+  parse-invalid-port-throws
+  build-full
+  build-minimal
+  parse-build-roundtrip
+  absolute-predicate
+  with-query-replaces
+  with-query-empty-map-removes
+  with-query-keeps-fragment
+  join-absolute-ref-wins
+  join-absolute-path-replaces
+  join-relative-resolves-against-dir
+  join-trailing-slash-base
+  join-dot-segments
+  join-drops-base-query-and-fragment
+  join-keeps-ref-query-and-fragment
+  join-empty-ref-returns-base
+  join-query-only-ref
+  join-protocol-relative
+  join-preserves-port-and-userinfo)

@@ -1,0 +1,64 @@
+;; scaffold.sema — turn this template into a new package in one sweep.
+;;
+;;   sema scaffold.sema -- <name> "<description>" "<author>" [repo-url]
+;;
+;; Renames sema-example → sema-<name>, the example/ prefix → <name>/, and fills
+;; in the description, author (in LICENSE), and repository URL across every file.
+;; Run it in a fresh copy of this template, then delete scaffold.sema and edit
+;; package.sema. See SCAFFOLD.md for the full flow.
+
+(define TEMPLATE-DESC "Greeting utilities demonstrating the sema-lisp package conventions")
+(define TEMPLATE-AUTHOR "Helge Sverre")
+(define TEMPLATE-REPO "https://github.com/sema-lisp/sema-example")
+
+;; The args after the script name (sys/args includes the interpreter + script).
+(define (script-args)
+  (define (after lst)
+    (cond ((null? lst) '())
+          ((string/ends-with? (first lst) "scaffold.sema") (rest lst))
+          (#t (after (rest lst)))))
+  (let ((a (after (sys/args))))
+    (if (and (not (null? a)) (= (first a) "--")) (rest a) a)))
+
+;; Apply a list of (from to) literal replacements to a file, in order.
+(define (fill-file! path replacements)
+  (when (file/exists? path)
+    (file/write path
+      (foldl (fn (acc pair) (string/replace acc (nth pair 0) (nth pair 1)))
+             (file/read path)
+             replacements))))
+
+(define (main)
+  (let ((args (script-args)))
+    (when (< (length args) 3)
+      (println "usage:   sema scaffold.sema -- <name> \"<description>\" \"<author>\" [repo-url]")
+      (println "example: sema scaffold.sema -- tavily \"Tavily web search for agents\" \"Ada Lovelace\"")
+      (exit 1))
+    (let* ((name    (nth args 0))
+           (desc    (nth args 1))
+           (author  (nth args 2))
+           (repo    (if (> (length args) 3)
+                      (nth args 3)
+                      (string-append "https://github.com/sema-lisp/sema-" name)))
+           (pkg     (string-append "sema-" name))
+           (prefix  (string-append name "/"))
+           ;; Order matters: rewrite the repo URL first (it still contains the
+           ;; template name), then the package name, then the function prefix.
+           (reps    (list (list TEMPLATE-REPO repo)
+                          (list "sema-example" pkg)
+                          (list "example/" prefix)
+                          (list TEMPLATE-DESC desc)
+                          (list TEMPLATE-AUTHOR author))))
+      (for-each (fn (f) (fill-file! f reps))
+                (list "sema.toml" "package.sema" "tests.sema" "README.md"
+                      "CHANGELOG.md" "LICENSE"))
+      (println (string-append "\n✓ Scaffolded " pkg))
+      (println (string-append "  prefix:     " prefix "  (public functions are " prefix "…)"))
+      (println (string-append "  repository: " repo))
+      (println "\nNext:")
+      (println "  1. rm scaffold.sema SCAFFOLD.md   # (optional) drop the template tooling")
+      (println "  2. edit package.sema — replace the example functions with yours")
+      (println "  3. sema tests.sema                # once: sema pkg add sema-test")
+      (println "  4. sema pkg login --token <token> && sema pkg publish"))))
+
+(main)

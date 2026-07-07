@@ -1,0 +1,210 @@
+;; Tests for sema-validate — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; --- fixtures ---------------------------------------------------------------
+
+(define user-schema
+  (validate/schema
+    {:name     (validate/required string?)
+     :age      (validate/required (validate/all-of number? (validate/in-range 0 150)))
+     :email    (validate/required (validate/matches #"^.+@.+\..+$"))
+     :role     (validate/required (validate/one-of "admin" "user" "guest"))
+     :nickname (validate/optional string?)}))
+
+(define good-user
+  {:name "Alice" :age 30 :email "alice@example.com" :role "admin"})
+
+;; --- valid? -----------------------------------------------------------------
+
+(define (valid-data-passes)
+  (test/assert-true (validate/valid? user-schema good-user)))
+
+(define (invalid-data-fails)
+  (test/assert-false (validate/valid? user-schema {:name 42})))
+
+(define (optional-field-may-be-absent)
+  (test/assert-true (validate/valid? user-schema good-user)))
+
+(define (optional-field-checked-when-present)
+  (test/assert-false (validate/valid? user-schema (assoc good-user :nickname 7)))
+  (test/assert-true  (validate/valid? user-schema (assoc good-user :nickname "Al"))))
+
+;; --- bare predicates & spec shapes -------------------------------------------
+
+(define (bare-predicate-spec-works)
+  (let ((sch (validate/schema {:name string?})))
+    (test/assert-true  (validate/valid? sch {:name "x"}))
+    (test/assert-false (validate/valid? sch {:name 1}))
+    (test/assert-false (validate/valid? sch {}))))  ; bare preds are required
+
+(define (nested-map-spec-works)
+  (let ((sch (validate/schema {:address {:street string? :zip string?}})))
+    (test/assert-true  (validate/valid? sch {:address {:street "Main" :zip "5000"}}))
+    (test/assert-false (validate/valid? sch {:address {:street "Main"}}))
+    (test/assert-false (validate/valid? sch {:address "not a map"}))
+    (test/assert-false (validate/valid? sch {}))))
+
+(define (validator-map-spec-works)
+  (let ((sch (validate/schema {:n (validate/in-range 1 10)})))
+    (test/assert-true  (validate/valid? sch {:n 5}))
+    (test/assert-false (validate/valid? sch {:n 11}))))
+
+;; --- validators -------------------------------------------------------------
+
+(define (one-of-accepts-and-rejects)
+  (let ((sch (validate/schema {:role (validate/one-of "a" "b")})))
+    (test/assert-true  (validate/valid? sch {:role "a"}))
+    (test/assert-false (validate/valid? sch {:role "c"}))))
+
+(define (all-of-combines-preds-and-validators)
+  (let ((sch (validate/schema {:age (validate/all-of number? (validate/in-range 0 10))})))
+    (test/assert-true  (validate/valid? sch {:age 5}))
+    (test/assert-false (validate/valid? sch {:age 50}))
+    (test/assert-false (validate/valid? sch {:age "5"}))))
+
+(define (list-of-checks-every-element)
+  (let ((sch (validate/schema {:tags (validate/list-of string?)})))
+    (test/assert-true  (validate/valid? sch {:tags (list "a" "b")}))
+    (test/assert-true  (validate/valid? sch {:tags (list)}))
+    (test/assert-false (validate/valid? sch {:tags (list "a" 1)}))
+    (test/assert-false (validate/valid? sch {:tags "not-a-list"}))))
+
+(define (list-of-accepts-validator-argument)
+  (let ((sch (validate/schema {:scores (validate/list-of (validate/in-range 0 100))})))
+    (test/assert-true  (validate/valid? sch {:scores (list 10 99)}))
+    (test/assert-false (validate/valid? sch {:scores (list 10 101)}))))
+
+(define (matches-checks-regex)
+  (let ((sch (validate/schema {:zip (validate/matches #"^\d{4}$")})))
+    (test/assert-true  (validate/valid? sch {:zip "5000"}))
+    (test/assert-false (validate/valid? sch {:zip "50"}))
+    (test/assert-false (validate/valid? sch {:zip 5000}))))
+
+(define (in-range-is-inclusive)
+  (let ((sch (validate/schema {:n (validate/in-range 1 3)})))
+    (test/assert-true  (validate/valid? sch {:n 1}))
+    (test/assert-true  (validate/valid? sch {:n 3}))
+    (test/assert-false (validate/valid? sch {:n 0}))
+    (test/assert-false (validate/valid? sch {:n 4}))))
+
+(define (min-length-strings-and-lists)
+  (let ((sch (validate/schema {:pw (validate/min-length 8)})))
+    (test/assert-true  (validate/valid? sch {:pw "12345678"}))
+    (test/assert-false (validate/valid? sch {:pw "1234567"}))
+    (test/assert-false (validate/valid? sch {:pw 12345678})))
+  (let ((sch (validate/schema {:xs (validate/min-length 2)})))
+    (test/assert-true  (validate/valid? sch {:xs (list 1 2)}))
+    (test/assert-false (validate/valid? sch {:xs (list 1)}))))
+
+(define (max-length-strings-and-lists)
+  (let ((sch (validate/schema {:code (validate/max-length 3)})))
+    (test/assert-true  (validate/valid? sch {:code "abc"}))
+    (test/assert-false (validate/valid? sch {:code "abcd"})))
+  (let ((sch (validate/schema {:xs (validate/max-length 1)})))
+    (test/assert-true  (validate/valid? sch {:xs (list 1)}))
+    (test/assert-false (validate/valid? sch {:xs (list 1 2)}))))
+
+;; --- required / optional wrapping -------------------------------------------
+
+(define (required-wraps-validator)
+  (let ((sch (validate/schema {:n (validate/required (validate/in-range 0 5))})))
+    (test/assert-false (validate/valid? sch {}))
+    (test/assert-true  (validate/valid? sch {:n 3}))))
+
+(define (optional-wraps-validator)
+  (let ((sch (validate/schema {:n (validate/optional (validate/in-range 0 5))})))
+    (test/assert-true  (validate/valid? sch {}))
+    (test/assert-true  (validate/valid? sch {:n 3}))
+    (test/assert-false (validate/valid? sch {:n 9}))))
+
+(define (optional-nested-spec-works)
+  (let ((sch (validate/schema {:address (validate/optional {:street string?})})))
+    (test/assert-true  (validate/valid? sch {}))
+    (test/assert-true  (validate/valid? sch {:address {:street "Main"}}))
+    (test/assert-false (validate/valid? sch {:address {:street 1}}))
+    (test/assert-false (validate/valid? sch {:address "nope"}))))
+
+(define (required-nested-spec-works)
+  (let ((sch (validate/schema {:address (validate/required {:street string?})})))
+    (test/assert-false (validate/valid? sch {}))
+    (test/assert-true  (validate/valid? sch {:address {:street "Main"}}))))
+
+;; --- errors -----------------------------------------------------------------
+
+(define (errors-empty-when-valid)
+  (test/assert-equal '() (validate/errors user-schema good-user)))
+
+(define (errors-report-path-message-value)
+  (let ((errs (validate/errors (validate/schema {:name string?}) {:name 42})))
+    (test/assert-equal 1 (length errs))
+    (test/assert-equal (list :name) (get (first errs) :path))
+    (test/assert-equal "expected string?" (get (first errs) :message))
+    (test/assert-equal 42 (get (first errs) :value))))
+
+(define (errors-report-missing-required)
+  (let ((errs (validate/errors (validate/schema {:name (validate/required string?)}) {})))
+    (test/assert-equal (list :name) (get (first errs) :path))
+    (test/assert-equal "required field missing" (get (first errs) :message))))
+
+(define (errors-nested-paths)
+  (let* ((sch  (validate/schema {:address {:zip (validate/matches #"^\d{4}$")}}))
+         (errs (validate/errors sch {:address {:zip "x"}})))
+    (test/assert-equal 1 (length errs))
+    (test/assert-equal (list :address :zip) (get (first errs) :path))))
+
+(define (errors-non-map-for-nested-spec)
+  (let ((errs (validate/errors (validate/schema {:address {:street string?}})
+                               {:address 42})))
+    (test/assert-equal (list :address) (get (first errs) :path))
+    (test/assert-equal "expected a map" (get (first errs) :message))))
+
+;; --- assert! ----------------------------------------------------------------
+
+(define (assert-returns-data-when-valid)
+  (test/assert-equal good-user (validate/assert! user-schema good-user)))
+
+(define (assert-throws-when-invalid)
+  (test/assert-throws (fn () (validate/assert! user-schema {:name 42}))))
+
+(define (assert-message-is-readable)
+  (let ((sch (validate/schema {:name (validate/required string?)
+                               :address {:zip (validate/matches #"^\d{4}$")}}))
+        (msg nil))
+    (try
+      (validate/assert! sch {:address {:zip "x"}})
+      (catch e (set! msg (if (and (map? e) (contains? e :message)) (get e :message) (str e)))))
+    (test/assert-contains msg "validate/assert!: validation failed")
+    (test/assert-contains msg "name: required field missing")
+    (test/assert-contains msg "address.zip: expected string matching")))
+
+(test/run!
+  valid-data-passes
+  invalid-data-fails
+  optional-field-may-be-absent
+  optional-field-checked-when-present
+  bare-predicate-spec-works
+  nested-map-spec-works
+  validator-map-spec-works
+  one-of-accepts-and-rejects
+  all-of-combines-preds-and-validators
+  list-of-checks-every-element
+  list-of-accepts-validator-argument
+  matches-checks-regex
+  in-range-is-inclusive
+  min-length-strings-and-lists
+  max-length-strings-and-lists
+  required-wraps-validator
+  optional-wraps-validator
+  optional-nested-spec-works
+  required-nested-spec-works
+  errors-empty-when-valid
+  errors-report-path-message-value
+  errors-report-missing-required
+  errors-nested-paths
+  errors-non-map-for-nested-spec
+  assert-returns-data-when-valid
+  assert-throws-when-invalid
+  assert-message-is-readable)

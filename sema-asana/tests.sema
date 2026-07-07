@@ -1,0 +1,177 @@
+;; Tests for sema-asana — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Offline tests always run. Live tests against the real Asana API run only
+;; when ASANA_ACCESS_TOKEN (or ASANA_TOKEN) is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+(define live-token (or (env "ASANA_ACCESS_TOKEN") (env "ASANA_TOKEN")))
+
+;; ---------------------------------------------------------------------------
+;; Client construction
+;; ---------------------------------------------------------------------------
+
+(define (client-with-explicit-token)
+  (let ((c (asana/client {:token "tok_123"})))
+    (test/assert-equal "tok_123" (:token c))
+    (test/assert-equal "https://app.asana.com/api/1.0" (:base-url c))
+    (test/assert-equal 30000 (:timeout c))))
+
+(define (client-overrides)
+  (let ((c (asana/client {:token "t" :base-url "https://example.test/api" :timeout 5000})))
+    (test/assert-equal "https://example.test/api" (:base-url c))
+    (test/assert-equal 5000 (:timeout c))))
+
+(define (client-missing-token-errors)
+  ;; Only meaningful when no token env var is set in this environment.
+  (if (nil? live-token)
+    (test/assert-throws (fn () (asana/client)))
+    (begin
+      (println "  (skipping missing-token case — a token env var is set)")
+      (test/assert-true #t))))
+
+;; ---------------------------------------------------------------------------
+;; Query string building
+;; ---------------------------------------------------------------------------
+
+(define (query-string-empty)
+  (test/assert-equal "" (asana/query-string {}))
+  (test/assert-equal "" (asana/query-string nil)))
+
+(define (query-string-basic)
+  (test/assert-equal "limit=50&workspace=123"
+                     (asana/query-string {:workspace "123" :limit 50})))
+
+(define (query-string-encodes)
+  (test/assert-equal "query=hello%20world%26co"
+                     (asana/query-string {:query "hello world&co"})))
+
+(define (query-string-values)
+  ;; booleans → true/false, keywords → name, lists → comma-joined
+  (test/assert-equal "archived=false" (asana/query-string {:archived #f}))
+  (test/assert-equal "completed=true" (asana/query-string {:completed #t}))
+  (test/assert-equal "resource_type=task" (asana/query-string {:resource_type :task}))
+  (test/assert-equal "opt_fields=name%2Ccompleted%2Cassignee.name"
+                     (asana/query-string {:opt_fields (list "name" "completed" "assignee.name")})))
+
+(define (query-string-string-keys)
+  (test/assert-equal "opt_fields=name" (asana/query-string {"opt_fields" "name"})))
+
+;; ---------------------------------------------------------------------------
+;; Body wrapping
+;; ---------------------------------------------------------------------------
+
+(define (wrap-body-envelope)
+  (test/assert-equal {:data {:name "Buy milk"}}
+                     (asana/wrap-body {:name "Buy milk"}))
+  (test/assert-equal "{\"data\":{\"completed\":true}}"
+                     (json/encode (asana/wrap-body {:completed #t}))))
+
+;; ---------------------------------------------------------------------------
+;; Argument validation (all offline — errors are raised before any request)
+;; ---------------------------------------------------------------------------
+
+(define fake-client (asana/client {:token "tok_fake"}))
+
+(define (request-rejects-bad-client)
+  (test/assert-throws (fn () (asana/request {:not-a-client #t} "GET" "/users/me")))
+  (test/assert-throws (fn () (asana/request "tok" "GET" "/users/me"))))
+
+(define (request-rejects-empty-path)
+  (test/assert-throws (fn () (asana/request fake-client "GET" ""))))
+
+(define (task-rejects-bad-gid)
+  (test/assert-throws (fn () (asana/task fake-client "")))
+  (test/assert-throws (fn () (asana/task fake-client 12345))))
+
+(define (projects-rejects-bad-gid)
+  (test/assert-throws (fn () (asana/projects fake-client nil))))
+
+(define (tasks-requires-project-or-assignee+workspace)
+  (test/assert-throws (fn () (asana/tasks fake-client {})))
+  (test/assert-throws (fn () (asana/tasks fake-client {:assignee "me"})))
+  (test/assert-throws (fn () (asana/tasks fake-client {:workspace "123"})))
+  (test/assert-throws (fn () (asana/tasks fake-client "not-a-map"))))
+
+(define (tasks-error-is-helpful)
+  (try
+    (begin (asana/tasks fake-client {:assignee "me"}) (test/assert-true #f))
+    (catch e
+      (test/assert-contains (:message e) ":assignee together with :workspace"))))
+
+(define (create-task-validates-fields)
+  (test/assert-throws (fn () (asana/create-task! fake-client "not-a-map")))
+  (test/assert-throws (fn () (asana/create-task! fake-client {:notes "no name"})))
+  (test/assert-throws (fn () (asana/create-task! fake-client {:name ""})))
+  ;; name present but no workspace/projects/parent
+  (test/assert-throws (fn () (asana/create-task! fake-client {:name "Task"}))))
+
+(define (update-task-validates)
+  (test/assert-throws (fn () (asana/update-task! fake-client "" {:name "x"})))
+  (test/assert-throws (fn () (asana/update-task! fake-client "123" "not-a-map"))))
+
+(define (delete-task-validates)
+  (test/assert-throws (fn () (asana/delete-task! fake-client nil))))
+
+(define (comment-validates)
+  (test/assert-throws (fn () (asana/comment! fake-client "" "hi")))
+  (test/assert-throws (fn () (asana/comment! fake-client "123" "")))
+  (test/assert-throws (fn () (asana/comment! fake-client "123" 42))))
+
+(define (stories-and-sections-validate)
+  (test/assert-throws (fn () (asana/stories fake-client "")))
+  (test/assert-throws (fn () (asana/sections fake-client ""))))
+
+(define (typeahead-validates)
+  (test/assert-throws (fn () (asana/typeahead fake-client "" "task" "q")))
+  (test/assert-throws (fn () (asana/typeahead fake-client "123" "" "q")))
+  (test/assert-throws (fn () (asana/typeahead fake-client "123" "task" 42))))
+
+;; ---------------------------------------------------------------------------
+;; Live tests — only when a token is present
+;; ---------------------------------------------------------------------------
+
+(define (live-me)
+  (let ((me (asana/me (asana/client))))
+    (test/assert-true (map? me))
+    (test/assert-true (string? (:gid me)))))
+
+(define (live-workspaces)
+  (let ((ws (asana/workspaces (asana/client))))
+    (test/assert-true (list? ws))
+    (test/assert-true (not (empty? ws)))
+    (test/assert-true (string? (:gid (first ws))))))
+
+(define offline-tests
+  (list client-with-explicit-token
+        client-overrides
+        client-missing-token-errors
+        query-string-empty
+        query-string-basic
+        query-string-encodes
+        query-string-values
+        query-string-string-keys
+        wrap-body-envelope
+        request-rejects-bad-client
+        request-rejects-empty-path
+        task-rejects-bad-gid
+        projects-rejects-bad-gid
+        tasks-requires-project-or-assignee+workspace
+        tasks-error-is-helpful
+        create-task-validates-fields
+        update-task-validates
+        delete-task-validates
+        comment-validates
+        stories-and-sections-validate
+        typeahead-validates))
+
+(define all-tests
+  (if (nil? live-token)
+    (begin
+      (println "sema-asana: no ASANA_ACCESS_TOKEN / ASANA_TOKEN — skipping live API tests")
+      offline-tests)
+    (append offline-tests (list live-me live-workspaces))))
+
+(apply test/run! all-tests)

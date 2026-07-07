@@ -1,0 +1,96 @@
+;; Tests for sema-graphql — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Everything up to the live section runs offline. The live test hits a public
+;; GraphQL API (countries.trevorblades.com) and only runs when SEMA_LIVE_TESTS
+;; is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Run a thunk expected to error; return the error message string.
+(define (error-message thunk)
+  (try
+    (begin (thunk) "<no error raised>")
+    (catch e (if (map? e) (get e :message) (str e)))))
+
+;; ---------------------------------------------------------------------------
+;; graphql/client
+;; ---------------------------------------------------------------------------
+
+(define (client-defaults)
+  (let ((c (graphql/client "https://api.example.com/graphql")))
+    (test/assert-equal "https://api.example.com/graphql" (:url c))
+    (test/assert-equal {} (:headers c))
+    (test/assert-equal 30000 (:timeout c))))
+
+(define (client-custom-options)
+  (let ((c (graphql/client "https://x/graphql"
+                           {:headers {:authorization "Bearer t"} :timeout 5000})))
+    (test/assert-equal {:authorization "Bearer t"} (:headers c))
+    (test/assert-equal 5000 (:timeout c))))
+
+(define (client-rejects-empty-url)
+  (test/assert-contains (error-message (fn () (graphql/client ""))) "non-empty"))
+
+(define (client-rejects-non-string-url)
+  (test/assert-contains (error-message (fn () (graphql/client 42))) "non-empty"))
+
+;; ---------------------------------------------------------------------------
+;; graphql/build-body
+;; ---------------------------------------------------------------------------
+
+(define (build-body-basic)
+  (test/assert-equal {:query "q" :variables {}} (graphql/build-body "q" nil nil)))
+
+(define (build-body-with-variables)
+  (test/assert-equal {:query "q" :variables {:id 1}} (graphql/build-body "q" {:id 1} nil)))
+
+(define (build-body-with-operation)
+  (test/assert-equal {:query "q" :variables {} :operationName "Op"}
+                     (graphql/build-body "q" nil "Op")))
+
+;; ---------------------------------------------------------------------------
+;; graphql/error-summary
+;; ---------------------------------------------------------------------------
+
+(define (error-summary-joins-messages)
+  (test/assert-equal "field missing; rate limited"
+                     (graphql/error-summary (list {:message "field missing"}
+                                                  {:message "rate limited"}))))
+
+(define (error-summary-handles-non-maps)
+  (test/assert-equal "oops" (graphql/error-summary (list "oops"))))
+
+;; ---------------------------------------------------------------------------
+;; graphql/execute — argument validation (offline)
+;; ---------------------------------------------------------------------------
+
+(define (execute-rejects-empty-query)
+  (test/assert-contains
+    (error-message (fn () (graphql/execute (graphql/client "https://x/graphql") "")))
+    "non-empty"))
+
+;; ---------------------------------------------------------------------------
+;; Live (guarded)
+;; ---------------------------------------------------------------------------
+
+(define (live-countries-query)
+  (if (nil? (env "SEMA_LIVE_TESTS"))
+    (println "  (skipping live GraphQL test — set SEMA_LIVE_TESTS=1)")
+    (let* ((c (graphql/client "https://countries.trevorblades.com/graphql"))
+           (data (graphql/query c "{ country(code: \"US\") { name } }")))
+      (test/assert-equal "United States" (get (get data :country) :name)))))
+
+(test/run!
+  client-defaults
+  client-custom-options
+  client-rejects-empty-url
+  client-rejects-non-string-url
+  build-body-basic
+  build-body-with-variables
+  build-body-with-operation
+  error-summary-joins-messages
+  error-summary-handles-non-maps
+  execute-rejects-empty-query
+  live-countries-query)

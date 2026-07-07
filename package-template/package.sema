@@ -1,0 +1,35 @@
+;; sema-example — greeting utilities demonstrating the sema-lisp package conventions
+;;
+;; This file is the package entrypoint: exactly one (module ...) form whose
+;; export list is the public API. Everything else stays private.
+
+(module sema-example
+  (export example/greet
+          example/greet-all
+          example/shout!)
+
+  ;; Private helper — not exported, invisible to importers.
+  (define (capitalize s)
+    (if (= s "")
+      s
+      (string-append (string/upper (substring s 0 1))
+                     (substring s 1 (string-length s)))))
+
+  (define (example/greet name . opts)
+    "Greet name. Options map: :greeting (default \"Hello\"), :punct (default \"!\")."
+    (let* ((o        (if (null? opts) {} (first opts)))
+           (greeting (get o :greeting "Hello"))
+           (punct    (get o :punct "!")))
+      (when (not (string? name))
+        (error (format "example/greet: name must be a string — got ~a" name)))
+      (format "~a, ~a~a" greeting (capitalize name) punct)))
+
+  (define (example/greet-all names)
+    "Greet every name in a list, returning a list of greetings."
+    (map example/greet names))
+
+  (define (example/shout! name)
+    "Greet name at full volume. Errors on an empty name."
+    (when (= name "")
+      (error "example/shout!: name must not be empty"))
+    (string/upper (example/greet name))))

@@ -1,0 +1,7 @@
+[package]
+name = "sema-qdrant"
+version = "0.1.0"
+description = "Store and search vector embeddings in a Qdrant vector database over its REST API"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"

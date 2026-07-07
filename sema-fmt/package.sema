@@ -1,0 +1,207 @@
+;; sema-fmt — Pretty-printing, table formatting, and tree rendering
+
+(module sema-fmt
+  (export fmt/pp
+          fmt/pprint
+          fmt/table
+          fmt/tree
+          fmt/bullet
+          fmt/indent)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private helpers
+  ;; -------------------------------------------------------------------------
+
+  (define (pad-right s width)
+    (string/pad-right (if (string? s) s (str s)) width))
+
+  (define (pad-left s width)
+    (string/pad-left (if (string? s) s (str s)) width))
+
+  ;; Scalar rendering — strings keep their quotes (readable, repr-style),
+  ;; everything else uses str.
+  (define (render-scalar v)
+    (if (string? v)
+      (string-append "\""
+                     (string/replace (string/replace v "\\" "\\\\") "\"" "\\\"")
+                     "\"")
+      (str v)))
+
+  ;; One-line rendering of any value, quoting nested strings.
+  (define (render-line v)
+    (cond
+      ((list? v)
+        (string-append "(" (string/join (map render-line v) " ") ")"))
+      ((map? v)
+        (string-append "{"
+          (string/join
+            (map (fn (k) (format "~a ~a" (render-scalar k) (render-line (get v k))))
+                 (keys v))
+            " ")
+          "}"))
+      (#t (render-scalar v))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Pretty-printer
+  ;; -------------------------------------------------------------------------
+
+  (define (pp-list lst indent width)
+    (let ((single (render-line lst)))
+      (if (<= (+ indent (string-length single)) width)
+        single
+        (let ((items (map (fn (v) (pp-val v (+ indent 1) width)) lst))
+              (pad   (string/repeat " " (+ indent 1))))
+          (string-append "(" (string/join items (string-append "\n" pad)) ")")))))
+
+  (define (pp-map m indent width)
+    (let ((ks (keys m))
+          (single (render-line m)))
+      (if (<= (+ indent (string-length single)) width)
+        single
+        (let ((entries
+                (map (fn (k)
+                       (let* ((kstr (render-scalar k))
+                              (val  (pp-val (get m k)
+                                            (+ indent 2 (string-length kstr))
+                                            width)))
+                         (format "~a ~a" kstr val)))
+                     ks))
+              (pad (string/repeat " " (+ indent 1))))
+          (string-append "{" (string/join entries (string-append "\n" pad)) "}")))))
+
+  (define (pp-val value indent width)
+    (cond
+      ((list? value) (pp-list value indent width))
+      ((map? value)  (pp-map value indent width))
+      (#t            (render-scalar value))))
+
+  (define (fmt/pp value . opts)
+    "Pretty-print a value to a string. Options map: :width (default 80).
+Collections that fit within :width stay on one line; otherwise they break
+with aligned indentation. Strings inside collections keep their quotes."
+    (let* ((o     (if (null? opts) {} (first opts)))
+           (width (get o :width 80)))
+      (pp-val value 0 width)))
+
+  (define (fmt/pprint value . opts)
+    "Pretty-print a value to stdout. Same options as fmt/pp."
+    (println (apply fmt/pp value opts)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Table formatting
+  ;; -------------------------------------------------------------------------
+
+  (define (col-header col)
+    (if (keyword? col) (keyword->string col) (str col)))
+
+  ;; A column is numeric when every present value in it is a number.
+  (define (numeric-col? rows col)
+    (and (any (fn (row) (not (nil? (get row col)))) rows)
+         (every (fn (row)
+                  (let ((v (get row col)))
+                    (or (nil? v) (number? v))))
+                rows)))
+
+  (define (fmt/table rows . opts)
+    "Format a list of maps as an ASCII table; returns \"\" for empty rows.
+Options map: :columns — explicit column order (list of keys); defaults to the
+sorted keys of the first row. Missing keys render as empty cells. Columns whose
+values are all numbers are right-aligned."
+    (if (empty? rows)
+      ""
+      (let* ((o    (if (null? opts) {} (first opts)))
+             (cols (get o :columns (keys (first rows))))
+             (col-widths
+               (map (fn (col)
+                      (apply max
+                             (string-length (col-header col))
+                             (map (fn (row) (string-length (str (get row col ""))))
+                                  rows)))
+                    cols))
+             (numeric (map (fn (col) (numeric-col? rows col)) cols))
+             (fmt-cell
+               (fn (v width right?)
+                 (if right? (pad-left v width) (pad-right v width))))
+             (fmt-cells
+               (fn (vals aligns)
+                 (string-append "| "
+                   (string/join
+                     (map (fn (triple)
+                            (fmt-cell (first triple)
+                                      (nth triple 1)
+                                      (nth triple 2)))
+                          (zip vals col-widths aligns))
+                     " | ")
+                   " |")))
+             (no-align (map (fn (c) #f) cols))
+             (header (fmt-cells (map col-header cols) no-align))
+             (sep (string-append "|-"
+                    (string/join (map (fn (w) (string/repeat "-" w)) col-widths) "-|-")
+                    "-|"))
+             (data-lines
+               (map (fn (row)
+                      (fmt-cells (map (fn (col) (str (get row col ""))) cols)
+                                 numeric))
+                    rows)))
+        (string/join (append (list header sep) data-lines) "\n"))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Tree rendering
+  ;; -------------------------------------------------------------------------
+
+  ;; A node is (label children), {:label "x" :children (...)}, or a bare
+  ;; leaf value.
+  (define (node-label node)
+    (cond
+      ((map? node)  (get node :label ""))
+      ((list? node) (first node))
+      (#t           node)))
+
+  (define (node-children node)
+    (cond
+      ((map? node)  (get node :children nil))
+      ((list? node) (if (null? (rest node)) nil (first (rest node))))
+      (#t           nil)))
+
+  (define (render-children children prefix)
+    (let ((n (length children)))
+      (string/join
+        (map (fn (i)
+               (let* ((node   (nth children i))
+                      (label  (node-label node))
+                      (subs   (node-children node))
+                      (last?  (= i (- n 1)))
+                      (branch (if last? "└── " "├── "))
+                      (cont   (if last? "    " "│   "))
+                      (line   (string-append prefix branch (str label))))
+                 (if (and subs (not (empty? subs)))
+                   (string-append line "\n"
+                     (render-children subs (string-append prefix cont)))
+                   line)))
+             (range n))
+        "\n")))
+
+  (define (fmt/tree label children)
+    "Render a tree with box-drawing characters. Each child node is
+(label children), {:label \"x\" :children (...)}, or a bare leaf value;
+children may be nil or empty for leaves."
+    (if (or (nil? children) (empty? children))
+      (str label)
+      (string-append (str label) "\n"
+        (render-children children ""))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Bullet list & indentation
+  ;; -------------------------------------------------------------------------
+
+  (define (fmt/bullet items)
+    "Render a bulleted list, one \"• item\" line per element."
+    (string/join
+      (map (fn (item) (string-append "• " (str item))) items)
+      "\n"))
+
+  (define (fmt/indent s n)
+    "Indent every line of s by n spaces."
+    (let ((pad (string/repeat " " n))
+          (lines (string/split s "\n")))
+      (string/join (map (fn (line) (string-append pad line)) lines) "\n"))))

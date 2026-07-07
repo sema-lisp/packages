@@ -1,0 +1,123 @@
+;; Tests for sema-tavily — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Everything up to the live section runs offline. Live tests hit api.tavily.com
+;; and only run when TAVILY_API_KEY is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Run a thunk expected to error; return the error message string.
+(define (error-message thunk)
+  (try
+    (begin (thunk) "<no error raised>")
+    (catch e (if (map? e) (get e :message) (str e)))))
+
+;; ---------------------------------------------------------------------------
+;; tavily/client
+;; ---------------------------------------------------------------------------
+
+(define (client-with-explicit-key)
+  (let ((c (tavily/client {:api-key "tvly-test"})))
+    (test/assert-equal "tvly-test" (:api-key c))
+    (test/assert-equal "https://api.tavily.com" (:base-url c))
+    (test/assert-equal 60000 (:timeout c))))
+
+(define (client-custom-options)
+  (let ((c (tavily/client {:api-key "k"
+                           :base-url "https://proxy.example.com/tavily/"
+                           :timeout 5000})))
+    ;; trailing slash on :base-url is stripped
+    (test/assert-equal "https://proxy.example.com/tavily" (:base-url c))
+    (test/assert-equal 5000 (:timeout c))))
+
+(define (client-without-key-errors)
+  ;; Only assertable when the env var is not set in this environment.
+  (if (nil? (env "TAVILY_API_KEY"))
+    (let ((msg (error-message (fn () (tavily/client)))))
+      (test/assert-contains msg "TAVILY_API_KEY"))
+    (begin
+      (println "  (skipping no-key assertion — TAVILY_API_KEY is set)")
+      (test/assert-true #t))))
+
+;; ---------------------------------------------------------------------------
+;; input validation (fails before any network I/O)
+;; ---------------------------------------------------------------------------
+
+(define offline-client (tavily/client {:api-key "tvly-test"}))
+
+(define (search-rejects-empty-query)
+  (test/assert-contains
+    (error-message (fn () (tavily/search offline-client "")))
+    "non-empty string"))
+
+(define (search-rejects-blank-query)
+  (test/assert-throws (fn () (tavily/search offline-client "   "))))
+
+(define (search-rejects-non-string-query)
+  (test/assert-throws (fn () (tavily/search offline-client 42))))
+
+(define (extract-rejects-empty-string)
+  (test/assert-contains
+    (error-message (fn () (tavily/extract offline-client "")))
+    "URL string"))
+
+(define (extract-rejects-empty-list)
+  (test/assert-throws (fn () (tavily/extract offline-client (list)))))
+
+;; ---------------------------------------------------------------------------
+;; request plumbing (unreachable host → network error raised, no hang)
+;; ---------------------------------------------------------------------------
+
+(define (request-raises-on-unreachable-host)
+  (let ((c (tavily/client {:api-key "k" :base-url "http://127.0.0.1:9" :timeout 1500})))
+    (test/assert-throws (fn () (tavily/search c "hello")))))
+
+;; ---------------------------------------------------------------------------
+;; Live tests — only when TAVILY_API_KEY is set
+;; ---------------------------------------------------------------------------
+
+(define (live-search-returns-results)
+  (let* ((c (tavily/client))
+         (r (tavily/search c "what is the capital of France"
+                           {:max_results 3 :include_answer #t})))
+    (test/assert-true (list? (get r :results)))
+    (test/assert-true (string? (get r :answer)))))
+
+(define (live-extract-returns-content)
+  (let* ((c (tavily/client))
+         (r (tavily/extract c "https://en.wikipedia.org/wiki/Lisp_(programming_language)")))
+    (test/assert-true (list? (get r :results)))))
+
+(define (live-bad-key-error-shape)
+  (let ((msg (error-message
+               (fn () (tavily/search (tavily/client {:api-key "tvly-invalid-key"})
+                                     "hello")))))
+    (test/assert-contains msg "POST")
+    (test/assert-contains msg "/search")))
+
+;; ---------------------------------------------------------------------------
+;; Runner
+;; ---------------------------------------------------------------------------
+
+(define offline-tests
+  (list client-with-explicit-key
+        client-custom-options
+        client-without-key-errors
+        search-rejects-empty-query
+        search-rejects-blank-query
+        search-rejects-non-string-query
+        extract-rejects-empty-string
+        extract-rejects-empty-list
+        request-raises-on-unreachable-host))
+
+(define live-tests
+  (if (nil? (env "TAVILY_API_KEY"))
+    (begin
+      (println "skipping live tests (TAVILY_API_KEY not set)")
+      (list))
+    (list live-search-returns-results
+          live-extract-returns-content
+          live-bad-key-error-shape)))
+
+(apply test/run! (append offline-tests live-tests))

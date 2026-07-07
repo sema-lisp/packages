@@ -1,0 +1,211 @@
+;; Tests for sema-fmt — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; ---------------------------------------------------------------------------
+;; fmt/pp
+;; ---------------------------------------------------------------------------
+
+(define (pp-scalar)
+  (test/assert-equal "42" (fmt/pp 42)))
+
+(define (pp-string-keeps-quotes)
+  (test/assert-equal "\"hi\"" (fmt/pp "hi")))
+
+(define (pp-string-escapes)
+  (test/assert-equal "\"a\\\"b\\\\c\"" (fmt/pp "a\"b\\c")))
+
+(define (pp-short-list-single-line)
+  (test/assert-equal "(1 2 3)" (fmt/pp (list 1 2 3))))
+
+(define (pp-strings-in-list-quoted)
+  (test/assert-equal "(\"a\" \"b\")" (fmt/pp (list "a" "b"))))
+
+(define (pp-short-map-single-line)
+  (test/assert-equal "{:a 1 :b 2}" (fmt/pp {:a 1 :b 2})))
+
+(define (pp-strings-in-map-quoted)
+  (test/assert-equal "{:name \"Alice\"}" (fmt/pp {:name "Alice"})))
+
+(define (pp-list-breaks-at-width)
+  (test/assert-equal "(1\n 2\n 3)" (fmt/pp (list 1 2 3) {:width 5})))
+
+(define (pp-map-breaks-at-width)
+  (test/assert-equal "{:a 1\n :b 2}" (fmt/pp {:a 1 :b 2} {:width 5})))
+
+(define (pp-nested-list-in-map-aligns)
+  ;; the list breaks and its items align under the opening paren
+  (test/assert-equal "{:xs (1\n      2\n      3)}"
+                     (fmt/pp {:xs (list 1 2 3)} {:width 10})))
+
+(define (pp-map-in-list-in-map-aligns)
+  (let ((out (fmt/pp {:rows (list {:name "Alice" :role "admin"})} {:width 20})))
+    (test/assert-equal
+      (string/join
+        (list "{:rows ({:name \"Alice\""
+              "         :role \"admin\"})}")
+        "\n")
+      out)))
+
+(define (pp-fits-stays-single-line)
+  (test/assert-equal "{:a (1 2)}" (fmt/pp {:a (list 1 2)} {:width 80})))
+
+(define (pp-empty-collections)
+  (test/assert-equal "()" (fmt/pp (list)))
+  (test/assert-equal "{}" (fmt/pp {})))
+
+;; ---------------------------------------------------------------------------
+;; fmt/table
+;; ---------------------------------------------------------------------------
+
+(define people
+  (list {:name "Alice" :age 30 :city "Oslo"}
+        {:name "Bob"   :age 25 :city "Bergen"}))
+
+(define (table-basic)
+  ;; default column order = sorted keys of the first row; numbers right-aligned
+  (test/assert-equal
+    (string/join
+      (list "| age | city   | name  |"
+            "|-----|--------|-------|"
+            "|  30 | Oslo   | Alice |"
+            "|  25 | Bergen | Bob   |")
+      "\n")
+    (fmt/table people)))
+
+(define (table-explicit-columns)
+  (test/assert-equal
+    (string/join
+      (list "| name  | age |"
+            "|-------|-----|"
+            "| Alice |  30 |"
+            "| Bob   |  25 |")
+      "\n")
+    (fmt/table people {:columns (list :name :age)})))
+
+(define (table-missing-keys-render-empty)
+  (test/assert-equal
+    (string/join
+      (list "| age | name  |"
+            "|-----|-------|"
+            "|  30 | Alice |"
+            "|     | Bob   |")
+      "\n")
+    (fmt/table (list {:name "Alice" :age 30}
+                     {:name "Bob"})
+               {:columns (list :age :name)})))
+
+(define (table-mixed-column-left-aligned)
+  ;; a column with a non-number value is not right-aligned
+  (test/assert-equal
+    (string/join
+      (list "| age |"
+            "|-----|"
+            "| 30  |"
+            "| n/a |")
+      "\n")
+    (fmt/table (list {:age 30} {:age "n/a"}))))
+
+(define (table-empty-rows)
+  (test/assert-equal "" (fmt/table (list))))
+
+;; ---------------------------------------------------------------------------
+;; fmt/tree
+;; ---------------------------------------------------------------------------
+
+(define (tree-nested)
+  (test/assert-equal
+    (string/join
+      (list "root"
+            "├── src"
+            "│   ├── main.sema"
+            "│   └── lib.sema"
+            "└── tests"
+            "    └── test.sema")
+      "\n")
+    (fmt/tree "root"
+      (list (list "src" (list (list "main.sema" nil) (list "lib.sema" nil)))
+            (list "tests" (list (list "test.sema" nil)))))))
+
+(define (tree-bare-leaves)
+  (test/assert-equal
+    (string/join
+      (list "root"
+            "├── a"
+            "└── b")
+      "\n")
+    (fmt/tree "root" (list "a" "b"))))
+
+(define (tree-map-nodes)
+  (test/assert-equal
+    (string/join
+      (list "root"
+            "└── src"
+            "    └── lib")
+      "\n")
+    (fmt/tree "root"
+      (list {:label "src" :children (list {:label "lib"})}))))
+
+(define (tree-no-children)
+  (test/assert-equal "leaf" (fmt/tree "leaf" nil))
+  (test/assert-equal "leaf" (fmt/tree "leaf" (list))))
+
+(define (tree-deep-nesting)
+  (test/assert-equal
+    (string/join
+      (list "a"
+            "└── b"
+            "    └── c"
+            "        └── d")
+      "\n")
+    (fmt/tree "a" (list (list "b" (list (list "c" (list "d"))))))))
+
+;; ---------------------------------------------------------------------------
+;; fmt/bullet & fmt/indent
+;; ---------------------------------------------------------------------------
+
+(define (bullet-list)
+  (test/assert-equal "• one\n• two\n• three"
+                     (fmt/bullet (list "one" "two" "three"))))
+
+(define (bullet-stringifies-items)
+  (test/assert-equal "• 1\n• :two" (fmt/bullet (list 1 :two))))
+
+(define (indent-lines)
+  (test/assert-equal "    hello\n    world" (fmt/indent "hello\nworld" 4)))
+
+(define (indent-zero)
+  (test/assert-equal "x" (fmt/indent "x" 0)))
+
+;; ---------------------------------------------------------------------------
+
+(test/run!
+  pp-scalar
+  pp-string-keeps-quotes
+  pp-string-escapes
+  pp-short-list-single-line
+  pp-strings-in-list-quoted
+  pp-short-map-single-line
+  pp-strings-in-map-quoted
+  pp-list-breaks-at-width
+  pp-map-breaks-at-width
+  pp-nested-list-in-map-aligns
+  pp-map-in-list-in-map-aligns
+  pp-fits-stays-single-line
+  pp-empty-collections
+  table-basic
+  table-explicit-columns
+  table-missing-keys-render-empty
+  table-mixed-column-left-aligned
+  table-empty-rows
+  tree-nested
+  tree-bare-leaves
+  tree-map-nodes
+  tree-no-children
+  tree-deep-nesting
+  bullet-list
+  bullet-stringifies-items
+  indent-lines
+  indent-zero)

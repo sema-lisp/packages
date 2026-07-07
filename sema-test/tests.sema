@@ -1,0 +1,112 @@
+;; Tests for sema-test — the framework testing itself. Run with: sema tests.sema
+
+(import "./package.sema")
+
+;; --- test/assert-equal -------------------------------------------------------
+
+(define (assert-equal-passes-on-equal)
+  (test/assert-equal 4 (+ 2 2))
+  (test/assert-equal "hi" "hi")
+  (test/assert-equal (list 1 2 3) (list 1 2 3))
+  (test/assert-equal {:a 1 :b (list 2)} {:a 1 :b (list 2)}))
+
+(define (assert-equal-throws-on-unequal)
+  (test/assert-throws (fn () (test/assert-equal 1 2)))
+  (test/assert-throws (fn () (test/assert-equal "a" "b")))
+  (test/assert-throws (fn () (test/assert-equal (list 1) (list 1 2)))))
+
+;; --- test/assert-true / test/assert-false ------------------------------------
+
+(define (assert-true-passes-on-truthy)
+  (test/assert-true #t)
+  (test/assert-true 0)
+  (test/assert-true "non-empty"))
+
+(define (assert-true-throws-on-falsy)
+  (test/assert-throws (fn () (test/assert-true #f)))
+  (test/assert-throws (fn () (test/assert-true nil))))
+
+(define (assert-false-passes-on-falsy)
+  (test/assert-false #f)
+  (test/assert-false nil))
+
+(define (assert-false-throws-on-truthy)
+  (test/assert-throws (fn () (test/assert-false #t)))
+  (test/assert-throws (fn () (test/assert-false 1))))
+
+;; --- test/assert-throws -------------------------------------------------------
+
+(define (assert-throws-passes-when-thunk-errors)
+  (test/assert-throws (fn () (error "boom"))))
+
+(define (assert-throws-throws-when-thunk-succeeds)
+  ;; The inner assert-throws must itself raise, which the outer one catches.
+  (test/assert-throws (fn () (test/assert-throws (fn () 42)))))
+
+;; --- test/assert-near ---------------------------------------------------------
+
+(define (assert-near-passes-within-tolerance)
+  (test/assert-near 1.0 1.1 0.2)
+  (test/assert-near 100 103 5)
+  ;; diff exactly equal to tolerance passes (binary-exact values)
+  (test/assert-near 1.0 1.25 0.25)
+  ;; order-independent
+  (test/assert-near 1.25 1.0 0.25))
+
+(define (assert-near-throws-outside-tolerance)
+  (test/assert-throws (fn () (test/assert-near 1.0 1.5 0.25)))
+  (test/assert-throws (fn () (test/assert-near 100 110 5))))
+
+;; --- test/assert-contains -----------------------------------------------------
+
+(define (assert-contains-on-strings)
+  (test/assert-contains "hello world" "lo wo")
+  (test/assert-contains "hello" "hello")
+  (test/assert-throws (fn () (test/assert-contains "hello" "bye"))))
+
+(define (assert-contains-on-lists)
+  (test/assert-contains (list 1 2 3) 2)
+  (test/assert-contains (list "a" (list 1 2)) (list 1 2))
+  (test/assert-throws (fn () (test/assert-contains (list 1 2 3) 4))))
+
+(define (assert-contains-rejects-other-types)
+  (test/assert-throws (fn () (test/assert-contains {:a 1} :a)))
+  (test/assert-throws (fn () (test/assert-contains 42 4))))
+
+;; --- test/run summary counts --------------------------------------------------
+
+(define (sample-pass) (test/assert-true #t))
+(define (sample-fail) (test/assert-equal 1 2))
+
+(define (run-counts-mixed-results)
+  ;; test/run prints its own report for the inner suite — that output is expected.
+  (test/assert-equal {:passed 2 :failed 1 :total 3}
+                     (test/run sample-pass sample-fail sample-pass)))
+
+(define (run-counts-all-passing)
+  (test/assert-equal {:passed 2 :failed 0 :total 2}
+                     (test/run sample-pass sample-pass)))
+
+(define (run-counts-all-failing)
+  (test/assert-equal {:passed 0 :failed 2 :total 2}
+                     (test/run sample-fail sample-fail)))
+
+;; ------------------------------------------------------------------------------
+
+(test/run!
+  assert-equal-passes-on-equal
+  assert-equal-throws-on-unequal
+  assert-true-passes-on-truthy
+  assert-true-throws-on-falsy
+  assert-false-passes-on-falsy
+  assert-false-throws-on-truthy
+  assert-throws-passes-when-thunk-errors
+  assert-throws-throws-when-thunk-succeeds
+  assert-near-passes-within-tolerance
+  assert-near-throws-outside-tolerance
+  assert-contains-on-strings
+  assert-contains-on-lists
+  assert-contains-rejects-other-types
+  run-counts-mixed-results
+  run-counts-all-passing
+  run-counts-all-failing)

@@ -1,0 +1,115 @@
+;; sema-test — test framework for Sema: define, run, and report test results
+
+(module sema-test
+  (export test/assert-equal
+          test/assert-true
+          test/assert-false
+          test/assert-throws
+          test/assert-near
+          test/assert-contains
+          test/run
+          test/run!)
+
+  ;; -------------------------------------------------------------------------
+  ;; Assertions — each raises a descriptive error on failure, returns #t on pass
+  ;; -------------------------------------------------------------------------
+
+  (define (test/assert-equal expected actual)
+    "Assert that expected and actual are deeply equal."
+    (when (not (equal? expected actual))
+      (error (format "expected ~a, got ~a" expected actual)))
+    #t)
+
+  (define (test/assert-true value)
+    "Assert that value is truthy."
+    (when (not value)
+      (error "expected truthy value, got falsy"))
+    #t)
+
+  (define (test/assert-false value)
+    "Assert that value is falsy."
+    (when value
+      (error (format "expected falsy value, got ~a" value)))
+    #t)
+
+  (define (test/assert-throws thunk)
+    "Assert that calling thunk raises an error."
+    (let ((threw #f))
+      (try
+        (begin (thunk) nil)
+        (catch e (set! threw #t)))
+      (when (not threw)
+        (error "expected an error to be thrown, but none was"))
+      #t))
+
+  (define (test/assert-near expected actual tolerance)
+    "Assert that expected and actual differ by at most tolerance."
+    (let ((diff (abs (- expected actual))))
+      (when (> diff tolerance)
+        (error (format "expected ~a ≈ ~a (tolerance ~a), diff was ~a"
+                       expected actual tolerance diff)))
+      #t))
+
+  (define (test/assert-contains haystack needle)
+    "Assert that a list contains an element or a string contains a substring."
+    (let ((found (cond
+                   ((string? haystack) (string/contains? haystack needle))
+                   ((list? haystack)   (any #(equal? % needle) haystack))
+                   (#t (error (format "test/assert-contains: expected list or string, got ~a" haystack))))))
+      (when (not found)
+        (error (format "expected ~a to contain ~a" haystack needle)))
+      #t))
+
+  ;; -------------------------------------------------------------------------
+  ;; Runner
+  ;; -------------------------------------------------------------------------
+
+  ;; "<native-fn check-parse>" / "<lambda check-parse>" → "check-parse"
+  (define (fn-name fn-val)
+    (let ((s (str fn-val)))
+      (if (and (string/starts-with? s "<")
+               (string/ends-with? s ">")
+               (string/contains? s " "))
+        (let ((inner (substring s 1 (- (string-length s) 1))))
+          (last (string/split inner " ")))
+        s)))
+
+  ;; Errors caught from user code are maps with :message — show just that.
+  (define (error-message err)
+    (if (and (map? err) (contains? err :message))
+      (get err :message)
+      (str err)))
+
+  (define (run-one test-fn)
+    (let ((passed #f)
+          (err nil))
+      (try
+        (begin (test-fn) (set! passed #t))
+        (catch e (set! err e)))
+      {:name (fn-name test-fn) :passed passed :error err}))
+
+  (define (print-result result)
+    (if (get result :passed)
+      (println (format "  ✓ ~a" (get result :name)))
+      (println (format "  ✗ ~a — ~a" (get result :name) (error-message (get result :error))))))
+
+  (define (test/run . test-fns)
+    "Run test functions, print a report, return {:passed :failed :total}."
+    (let* ((results (map run-one test-fns))
+           (passed  (length (filter #(get % :passed) results)))
+           (total   (length results))
+           (failed  (- total passed)))
+      (println "")
+      (for-each print-result results)
+      (println "")
+      (if (= failed 0)
+        (println (format "All ~a tests passed ✓" total))
+        (println (format "~a/~a tests failed ✗" failed total)))
+      {:passed passed :failed failed :total total}))
+
+  (define (test/run! . test-fns)
+    "Run test functions and exit with code 1 if any fail."
+    (let ((summary (apply test/run test-fns)))
+      (when (> (get summary :failed) 0)
+        (exit 1))
+      summary)))

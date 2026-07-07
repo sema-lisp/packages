@@ -1,0 +1,7 @@
+[package]
+name = "sema-exa"
+version = "0.1.0"
+description = "Search the web and retrieve page contents through the Exa neural search API"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"

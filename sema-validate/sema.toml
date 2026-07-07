@@ -1,0 +1,8 @@
+[package]
+name = "sema-validate"
+version = "0.1.0"
+description = "Schema validation for maps and data structures"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

@@ -1,0 +1,322 @@
+;; sema-config — layered configuration: files, env vars, profiles, and
+;; reference expansion, modeled on Clojure's aero + environ.
+;;
+;; Directive keys use a % sigil (:%env, :%ref, :%or, :%profiles) because the
+;; Sema reader does not accept $ in keywords — % is the closest readable sigil
+;; and works both in source code and in .sema config files.
+
+(module sema-config
+  (export config/read
+          config/load
+          config/env-overrides
+          config/get
+          config/get-in
+          config/require!)
+
+  ;; -------------------------------------------------------------------------
+  ;; Directive keys
+  ;; -------------------------------------------------------------------------
+
+  (define env-key      :%env)
+  (define ref-key      :%ref)
+  (define or-key       :%or)
+  (define profiles-key :%profiles)
+
+  ;; -------------------------------------------------------------------------
+  ;; Small helpers
+  ;; -------------------------------------------------------------------------
+
+  ;; Vectors and lists are both valid sequences in config data; lists are the
+  ;; common denominator for internal traversal.
+  (define (seq->list x)
+    (if (vector? x) (map (fn (e) e) x) x))
+
+  ;; Map f over a list or vector, preserving the input's sequence type.
+  (define (seq-map f x)
+    (if (vector? x)
+      (list->vector (map f x))
+      (map f x)))
+
+  (define (key->name k)
+    (if (keyword? k) (keyword/to-string k) (str k)))
+
+  ;; Render a key path for error messages: (:db :host) → "db.host".
+  (define (path->str path)
+    (if (null? path)
+      "<root>"
+      (string/join (map key->name path) ".")))
+
+  ;; #t iff every key in path exists (contains?, not nil-valued) in m.
+  (define (path-present? m path)
+    (cond
+      ((null? path) #t)
+      ((and (map? m) (contains? m (first path)))
+       (path-present? (get m (first path)) (rest path)))
+      (#t #f)))
+
+  ;; Recursively convert string map keys to keywords; values are normalized
+  ;; too. Lists/vectors are traversed; scalars pass through.
+  (define (normalize-keys v)
+    (cond
+      ((map? v)
+       (foldl (fn (acc entry)
+                (let ((k (first entry)))
+                  (assoc acc
+                         (if (string? k) (string/to-keyword k) k)
+                         (normalize-keys (nth entry 1)))))
+              {}
+              (map/entries v)))
+      ((or (list? v) (vector? v)) (seq-map normalize-keys v))
+      (#t v)))
+
+  ;; -------------------------------------------------------------------------
+  ;; File parsing
+  ;; -------------------------------------------------------------------------
+
+  ;; Dispatch on file extension: .toml, .json, or .sema (a single map literal
+  ;; read with the Sema reader).
+  (define (parse-file path)
+    (let* ((raw-ext (path/extension path))
+           (ext (if (nil? raw-ext) "" (string/lower raw-ext))))
+      (cond
+        ((= ext "toml") (toml/decode (file/read path)))
+        ((= ext "json") (json/decode (file/read path)))
+        ((= ext "sema")
+         (let ((v (read/string (file/read path))))
+           (if (map? v)
+             v
+             (error (format "config/read: ~a must contain a single map literal — got ~a"
+                            path v)))))
+        (#t (error (format "config/read: unsupported extension ~s for ~a — use .toml, .json, or .sema"
+                           ext path))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Profiles
+  ;; -------------------------------------------------------------------------
+
+  ;; opts :profile (keyword or string) wins; else the SEMA_PROFILE env var;
+  ;; else nil (no profile sections are applied).
+  (define (resolve-profile opts)
+    (let ((p (get opts :profile)))
+      (cond
+        ((keyword? p) p)
+        ((string? p) (string/to-keyword p))
+        ((nil? p)
+         (let ((e (env "SEMA_PROFILE")))
+           (if (nil? e) nil (string/to-keyword e))))
+        (#t (error (format "config/load: :profile must be a keyword or string — got ~a" p))))))
+
+  ;; Merge the selected profile's map over its parent level and drop the
+  ;; :%profiles key everywhere, recursively. With no profile selected the
+  ;; :%profiles sections are simply removed.
+  (define (apply-profiles v profile)
+    (cond
+      ((map? v)
+       (let* ((profs (get v profiles-key))
+              (base (dissoc v profiles-key))
+              (merged (if (and (map? profs)
+                               (not (nil? profile))
+                               (contains? profs profile))
+                        (map/deep-merge base (get profs profile))
+                        base)))
+         (if (contains? merged profiles-key)
+           (apply-profiles merged profile)
+           (map/map-vals (fn (val) (apply-profiles val profile)) merged))))
+      ((or (list? v) (vector? v))
+       (seq-map (fn (x) (apply-profiles x profile)) v))
+      (#t v)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Expansion
+  ;; -------------------------------------------------------------------------
+
+  ;; Coerce an env var's string value per :as — :int, :float, :bool, or :str.
+  (define (coerce-env raw as path var)
+    (cond
+      ((or (nil? as) (= as :str)) raw)
+      ((= as :int)
+       (try (int raw)
+            (catch e
+              (error (format "config/load: at ~a — cannot coerce ~a value ~s to :int"
+                             (path->str path) var raw)))))
+      ((= as :float)
+       (try (float raw)
+            (catch e
+              (error (format "config/load: at ~a — cannot coerce ~a value ~s to :float"
+                             (path->str path) var raw)))))
+      ((= as :bool)
+       (let ((v (string/lower raw)))
+         (cond
+           ((or (= v "true") (= v "1")) #t)
+           ((or (= v "false") (= v "0")) #f)
+           (#t (error (format "config/load: at ~a — cannot coerce ~a value ~s to :bool (expected true/false/1/0)"
+                              (path->str path) var raw))))))
+      (#t (error (format "config/load: at ~a — unknown :as coercion ~a (use :int, :float, :bool, or :str)"
+                         (path->str path) as)))))
+
+  ;; {:%env "PORT" :default 3000 :as :int} → coerced env value; the :default
+  ;; is returned as-is (already typed) when the var is unset.
+  (define (expand-env directive path)
+    (let ((name (get directive env-key)))
+      (when (not (string? name))
+        (error (format "config/load: at ~a — :%env expects a variable name string, got ~a"
+                       (path->str path) name)))
+      (let ((raw (env name)))
+        (if (nil? raw)
+          (if (contains? directive :default)
+            (get directive :default)
+            (error (format "config/load: at ~a — environment variable ~a is not set and no :default was given"
+                           (path->str path) name)))
+          (coerce-env raw (get directive :as) path name)))))
+
+  ;; Substitute ${VAR} / ${VAR:default} substrings in s with env var values.
+  (define (interpolate s path)
+    (let ((start (string/index-of s "${")))
+      (if (nil? start)
+        s
+        (let* ((prefix (substring s 0 start))
+               (tail (substring s (+ start 2) (string-length s)))
+               (close (string/index-of tail "}")))
+          (when (nil? close)
+            (error (format "config/load: at ~a — unterminated ${ in ~s"
+                           (path->str path) s)))
+          (let* ((inner (substring tail 0 close))
+                 (remainder (substring tail (+ close 1) (string-length tail)))
+                 (colon (string/index-of inner ":"))
+                 (var (if (nil? colon) inner (substring inner 0 colon)))
+                 (dflt (if (nil? colon) nil (substring inner (+ colon 1) (string-length inner))))
+                 (val (env var)))
+            (when (and (nil? val) (nil? dflt))
+              (error (format "config/load: at ~a — environment variable ~a is not set and ${~a} has no default"
+                             (path->str path) var var)))
+            (str prefix
+                 (if (nil? val) dflt val)
+                 (interpolate remainder path)))))))
+
+  ;; {:%ref [:db :host]} → the expanded value at that path in the same config.
+  ;; visiting is the chain of ref paths currently being resolved, used to
+  ;; detect reference cycles.
+  (define (expand-ref directive root path visiting)
+    (let* ((rp (seq->list (get directive ref-key)))
+           (key (path->str rp)))
+      (when (any (fn (seen) (= seen key)) visiting)
+        (error (format "config/load: at ~a — :%ref cycle: ~a"
+                       (path->str path)
+                       (string/join (reverse (cons key visiting)) " -> "))))
+      (when (not (path-present? root rp))
+        (error (format "config/load: at ~a — :%ref path ~a does not exist in the config"
+                       (path->str path) key)))
+      (expand (map/get-in root rp) root rp (cons key visiting))))
+
+  ;; {:%or [a b c]} → the first alternative that expands to non-nil.
+  ;; Alternatives are expanded one at a time, so later ones are untouched
+  ;; once a value is found. An unset :%env alternative still needs
+  ;; {:default nil} to fall through rather than error — nil-on-missing is
+  ;; opted into, never silent.
+  (define (first-non-nil alts root path visiting)
+    (if (null? alts)
+      nil
+      (let ((v (expand (first alts) root path visiting)))
+        (if (nil? v)
+          (first-non-nil (rest alts) root path visiting)
+          v))))
+
+  ;; Recursive expansion over the merged, profile-applied config. root is that
+  ;; same whole map (so :%ref resolves absolute paths); path tracks the current
+  ;; location for error messages.
+  (define (expand v root path visiting)
+    (cond
+      ((map? v)
+       (cond
+         ((contains? v env-key) (expand-env v path))
+         ((contains? v ref-key) (expand-ref v root path visiting))
+         ((contains? v or-key)
+          (first-non-nil (seq->list (get v or-key)) root path visiting))
+         (#t
+          (foldl (fn (acc entry)
+                   (let ((k (first entry)))
+                     (assoc acc k (expand (nth entry 1) root
+                                          (append path (list k)) visiting))))
+                 {}
+                 (map/entries v)))))
+      ((or (list? v) (vector? v))
+       (seq-map (fn (x) (expand x root path visiting)) v))
+      ((string? v) (interpolate v path))
+      (#t v)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Sources
+  ;; -------------------------------------------------------------------------
+
+  ;; A source is a file path (string) or an inline map (already keyword-keyed,
+  ;; e.g. from config/env-overrides).
+  (define (load-source src)
+    (cond
+      ((string? src) (config/read src))
+      ((map? src) (normalize-keys src))
+      (#t (error (format "config/load: sources must be file paths or maps — got ~a" src)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Public API
+  ;; -------------------------------------------------------------------------
+
+  (define (config/read path . opts)
+    "Read one config file by extension (.toml, .json, or .sema) into a keyword-keyed map. Options: {:optional #t} returns {} instead of erroring when the file is missing."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (optional (get o :optional #f)))
+      (if (file/exists? path)
+        (normalize-keys (parse-file path))
+        (if optional
+          {}
+          (error (format "config/read: file not found: ~a — create it or pass {:optional #t}" path))))))
+
+  (define (config/load sources . opts)
+    "Load layered configuration: deep-merge sources left-to-right (later wins), apply the selected profile, then expand :%env/:%ref/:%or directives and ${VAR} strings. Sources are file paths and/or maps; a single path or map is also accepted. Options: {:profile :prod} (falls back to the SEMA_PROFILE env var)."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (srcs (cond
+                   ((or (string? sources) (map? sources)) (list sources))
+                   ((or (list? sources) (vector? sources)) (seq->list sources))
+                   (#t (error (format "config/load: sources must be a list of paths/maps — got ~a" sources)))))
+           (profile (resolve-profile o))
+           ;; Profiles resolve per source before merging, so a base file's
+           ;; :%profiles section can never clobber a later source's override.
+           (layers (map (fn (src) (apply-profiles (load-source src) profile))
+                        srcs))
+           (merged (foldl map/deep-merge {} layers)))
+      (expand merged merged (list) (list))))
+
+  (define (config/env-overrides prefix)
+    "Collect all environment variables starting with prefix into a nested map: APP_DB__HOST=x → {:db {:host \"x\"}}. Double underscores nest; single segments become lowercase kebab-case keywords. Values stay strings — coerce at the consumer via :%env or your own parsing."
+    (foldl (fn (acc entry)
+             (let ((name (keyword/to-string (first entry))))
+               (if (string/starts-with? name prefix)
+                 (let* ((tail (substring name (string-length prefix) (string-length name)))
+                        (segments (filter (fn (s) (not (= s "")))
+                                          (string/split tail "__")))
+                        (path (map (fn (s)
+                                     (string/to-keyword
+                                       (string/replace (string/lower s) "_" "-")))
+                                   segments)))
+                   (if (null? path)
+                     acc
+                     (map/assoc-in acc path (nth entry 1))))
+                 acc)))
+           {}
+           (map/entries (sys/env-all))))
+
+  (define (config/get cfg key . default)
+    "Get a top-level config value, falling back to default (nil when omitted). Thin wrapper over the stdlib get, kept for API symmetry."
+    (get cfg key (if (null? default) nil (first default))))
+
+  (define (config/get-in cfg path . default)
+    "Get a nested config value at a key path, falling back to default (nil when omitted). Same semantics as the stdlib map/get-in, kept for API symmetry."
+    (map/get-in cfg (seq->list path) (if (null? default) nil (first default))))
+
+  (define (config/require! cfg paths)
+    "Assert that every key path in paths exists in cfg — errors listing ALL missing paths at once. Returns cfg for chaining."
+    (let ((missing (filter (fn (p) (not (path-present? cfg (seq->list p))))
+                           (seq->list paths))))
+      (when (not (null? missing))
+        (error (format "config/require!: missing required config paths: ~a — provide them in a config source or env override"
+                       (string/join (map (fn (p) (path->str (seq->list p))) missing) ", "))))
+      cfg)))

@@ -1,0 +1,140 @@
+;; sema-exa — a thin, data-in/data-out client for the Exa search API.
+;;
+;; Every call takes a client (built with exa/client) as its first argument.
+;; Requests and responses are plain maps with keyword keys; JSON encoding and
+;; decoding happen inside the client. Non-2xx responses raise an error that
+;; names the method, path, status, and the API's own message.
+
+(module sema-exa
+  (export exa/client
+          exa/request
+          exa/search
+          exa/get-contents
+          exa/find-similar)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Client
+  ;; ---------------------------------------------------------------------------
+
+  (define (exa/client . opts)
+    "Build an Exa client; the API key falls back to the EXA_API_KEY env var."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (key (or (get o :api-key) (env "EXA_API_KEY"))))
+      (when (not key)
+        (error "exa: no API key — pass {:api-key \"...\"} or set EXA_API_KEY"))
+      {:api-key key
+       :base-url (or (get o :base-url) "https://api.exa.ai")}))
+
+  (define (exa/request client method path body)
+    "Send a request to the Exa API; raises on non-2xx with method/path/status/message."
+    (let* ((url (string-append (get client :base-url) path))
+           (headers {:x-api-key (get client :api-key)
+                     :accept "application/json"})
+           (resp (http/request method url {:headers headers} body))
+           (status (get resp :status))
+           (raw (get resp :body))
+           (data (if (> (string-length raw) 0) (json/decode raw) {})))
+      (if (and (>= status 200) (< status 300))
+        data
+        (error (format "exa: ~a ~a failed (~a) — ~a"
+                       method path status (exa-error-message data))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Operations
+  ;; ---------------------------------------------------------------------------
+
+  (define (exa/search client query . opts)
+    "Search the web for a query string and return the decoded search response.
+
+Options map (all optional, keyword keys):
+  :type          search mode: \"auto\" (default), \"neural\", \"keyword\",
+                 \"fast\", \"deep\", \"instant\"
+  :num-results   number of results to return, 1-100 (default: API default of 10)
+  :category      focus filter, e.g. \"news\", \"research paper\", \"company\"
+  :include-domains / :exclude-domains  lists of domain strings
+  :start-published-date / :end-published-date  ISO-8601 date strings
+  :text          #t to include full page text (default #t)
+  :highlights    #t to include relevant highlight snippets (default #f)
+  :summary       #t to include an LLM summary (default #f)"
+    (when (or (not (string? query)) (= (string-length query) 0))
+      (error "exa: search query must be a non-empty string — pass the text to search for"))
+    (let* ((o (if (null? opts) {} (first opts)))
+           (body (exa-with-search-opts {:query query} o)))
+      (exa/request client "POST" "/search" body)))
+
+  (define (exa/get-contents client urls . opts)
+    "Retrieve page contents for a list of URLs and return the decoded response.
+
+Options map (all optional, keyword keys):
+  :text        #t to include full page text (default #t)
+  :highlights  #t to include relevant highlight snippets (default #f)
+  :summary     #t to include an LLM summary (default #f)"
+    (when (not (list? urls))
+      (error "exa: get-contents expects a list of URLs — pass (list \"https://...\")"))
+    (when (null? urls)
+      (error "exa: get-contents needs at least one URL — pass (list \"https://...\")"))
+    (let* ((o (if (null? opts) {} (first opts)))
+           (body (exa-with-content-opts {:urls urls} o)))
+      (exa/request client "POST" "/contents" body)))
+
+  (define (exa/find-similar client url . opts)
+    "Find links similar to a URL and return the decoded search response.
+
+Options map (all optional, keyword keys):
+  :num-results            number of results, 1-100
+  :exclude-source-domain  #t to drop results from the source URL's domain
+  :include-domains / :exclude-domains  lists of domain strings
+  :text / :highlights / :summary  content flags (see exa/search)"
+    (when (or (not (string? url)) (= (string-length url) 0))
+      (error "exa: find-similar needs a non-empty URL string — pass the source URL to match against"))
+    (let* ((o (if (null? opts) {} (first opts)))
+           (base (assoc {:url url} :excludeSourceDomain
+                        (if (get o :exclude-source-domain) #t #f)))
+           (body (exa-with-search-opts base o)))
+      (exa/request client "POST" "/findSimilar" body)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Private helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pull the human-readable message out of an Exa error body, whatever its shape.
+  (define (exa-error-message data)
+    (or (get data :error)
+        (get data :message)
+        "unknown error"))
+
+  ;; Build the `contents` sub-object from the text/highlights/summary flags.
+  ;; Defaults to requesting full text so a bare search returns usable bodies.
+  (define (exa-content-block o)
+    (let* ((want-text (if (exa-has-key? o :text) (get o :text) #t))
+           (b (if want-text (assoc {} :text #t) {}))
+           (b (if (get o :highlights) (assoc b :highlights #t) b))
+           (b (if (get o :summary) (assoc b :summary #t) b)))
+      b))
+
+  ;; Attach search-style options (results, filters) plus the contents block.
+  (define (exa-with-search-opts body o)
+    (let* ((body (exa-put body :type (get o :type)))
+           (body (exa-put body :numResults (get o :num-results)))
+           (body (exa-put body :category (get o :category)))
+           (body (exa-put body :includeDomains (get o :include-domains)))
+           (body (exa-put body :excludeDomains (get o :exclude-domains)))
+           (body (exa-put body :startPublishedDate (get o :start-published-date)))
+           (body (exa-put body :endPublishedDate (get o :end-published-date)))
+           (contents (exa-content-block o)))
+      (assoc body :contents contents)))
+
+  ;; The /contents endpoint takes text/highlights/summary at the top level.
+  (define (exa-with-content-opts body o)
+    (let* ((want-text (if (exa-has-key? o :text) (get o :text) #t))
+           (body (if want-text (assoc body :text #t) body))
+           (body (if (get o :highlights) (assoc body :highlights #t) body))
+           (body (if (get o :summary) (assoc body :summary #t) body)))
+      body))
+
+  ;; assoc a key only when the value is present, so we never send nil fields.
+  (define (exa-put m k v)
+    (if (null? v) m (assoc m k v)))
+
+  (define (exa-has-key? m k)
+    (not (null? (get m k)))))

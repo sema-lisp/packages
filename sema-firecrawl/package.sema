@@ -1,0 +1,146 @@
+;; sema-firecrawl — Firecrawl API v2 client for scraping, crawling, mapping,
+;; and searching the web.
+;;
+;; A client is a plain map built by (firecrawl/client ...) and passed as the
+;; first argument to every call. Responses are JSON-decoded into keyword-keyed
+;; maps; non-2xx statuses raise an error carrying method, path, status, and the
+;; API's own error message. (firecrawl/request ...) is the raw escape hatch for
+;; endpoints the wrappers don't cover.
+
+(module sema-firecrawl
+  (export firecrawl/client
+          firecrawl/request
+          firecrawl/scrape
+          firecrawl/crawl
+          firecrawl/crawl-status
+          firecrawl/map
+          firecrawl/search)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: helpers
+  ;; -------------------------------------------------------------------------
+
+  ;; Merge a caller-supplied options map onto a base body map. Options win.
+  ;; nil or an empty options map returns the base unchanged.
+  (define (merge-opts base opts)
+    (if (or (nil? opts) (empty? (keys opts)))
+      base
+      (foldl (fn (acc k) (assoc acc k (get opts k))) base (keys opts))))
+
+  ;; First element of a variadic opts list, or {} when none was supplied.
+  (define (opt-map opts-list)
+    (if (null? opts-list) {} (first opts-list)))
+
+  ;; Reject anything that isn't a non-empty string, with a caller-facing error.
+  (define (require-string! label v)
+    (when (or (not (string? v)) (string/empty? v))
+      (error (format "firecrawl: ~a must be a non-empty string — got ~a" label v))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (firecrawl/client . opts)
+    "Build a Firecrawl API client map. Options: :api-key (default: FIRECRAWL_API_KEY env var), :base-url (default \"https://api.firecrawl.dev\"), :timeout in ms (default 60000). Errors if no key is found."
+    (let* ((o (opt-map opts))
+           (api-key (or (get o :api-key) (env "FIRECRAWL_API_KEY"))))
+      (when (nil? api-key)
+        (error "firecrawl: no API key — pass {:api-key \"...\"} or set the FIRECRAWL_API_KEY environment variable"))
+      {:api-key api-key
+       :base-url (string/chop-end (get o :base-url "https://api.firecrawl.dev") "/")
+       :timeout (get o :timeout 60000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: request plumbing
+  ;; -------------------------------------------------------------------------
+
+  (define (client-headers client)
+    {"Authorization" (string-append "Bearer " (:api-key client))
+     "Content-Type" "application/json"
+     "User-Agent" "sema-firecrawl"})
+
+  ;; Path may be an API path ("/v2/scrape") or a full URL.
+  (define (build-url client path)
+    (if (string/starts-with? path "http")
+      path
+      (string-append (:base-url client) (string/ensure-start path "/"))))
+
+  ;; Best error message we can pull from a failed response body.
+  (define (api-error-message body)
+    (let ((decoded (try (json/decode body) (catch e nil))))
+      (if (map? decoded)
+        (or (get decoded :error) (get decoded :message) (string/take (string/trim body) 200))
+        (string/take (string/trim body) 200))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (string/empty? (string/trim body)))
+      {}
+      (json/decode body)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Escape hatch
+  ;; -------------------------------------------------------------------------
+
+  (define (firecrawl/request client method path body)
+    "Make a raw Firecrawl API request. method is \"GET\"/\"POST\"/..., path an API path (\"/v2/scrape\") or full URL, body a map JSON-encoded into the request (nil for none). Returns the decoded JSON body ({} when empty); raises on non-2xx with method, path, status, and the API's error message."
+    (let* ((url (build-url client path))
+           (opts {:headers (client-headers client) :timeout (:timeout client)})
+           (resp (if (nil? body)
+                   (http/request method url opts)
+                   (http/request method url opts body)))
+           (status (:status resp)))
+      (if (and (>= status 200) (< status 300))
+        (decode-body (:body resp))
+        (error (format "firecrawl: ~a ~a → ~a: ~a"
+                       method path status (api-error-message (:body resp)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Scrape
+  ;; -------------------------------------------------------------------------
+
+  (define (firecrawl/scrape client url . opts)
+    "Scrape a single URL and return its document map (:markdown, :metadata, and any other requested formats). opts is a map merged onto the request body; :formats defaults to [\"markdown\"] (override for :html, :json, :screenshot, :links, ...). Other keys pass through (:onlyMainContent, :waitFor, :timeout, :actions, ...)."
+    (require-string! "url" url)
+    (let* ((o (opt-map opts))
+           (body (merge-opts {:url url :formats ["markdown"]} o))
+           (result (firecrawl/request client "POST" "/v2/scrape" body)))
+      (get result :data {})))
+
+  ;; -------------------------------------------------------------------------
+  ;; Crawl (async: submit then poll)
+  ;; -------------------------------------------------------------------------
+
+  (define (firecrawl/crawl client url . opts)
+    "Submit an asynchronous crawl starting at url and return the job map ({:success #t :id \"...\" :url \"...\"}). Poll it with firecrawl/crawl-status using the :id. opts is a map merged onto the request body (:limit, :includePaths, :excludePaths, :maxDiscoveryDepth, :scrapeOptions, ...)."
+    (require-string! "url" url)
+    (let ((body (merge-opts {:url url} (opt-map opts))))
+      (firecrawl/request client "POST" "/v2/crawl" body)))
+
+  (define (firecrawl/crawl-status client id)
+    "Fetch the status of a crawl job by id. Returns a map with :status (\"scraping\", \"completed\", or \"failed\"), :total, :completed, and :data (the documents scraped so far)."
+    (require-string! "id" id)
+    (firecrawl/request client "GET"
+                       (string-append "/v2/crawl/" id)
+                       nil))
+
+  ;; -------------------------------------------------------------------------
+  ;; Map
+  ;; -------------------------------------------------------------------------
+
+  (define (firecrawl/map client url . opts)
+    "Map a site starting at url and return its list of discovered link maps (each {:url ... :title? ... :description? ...}). opts is a map merged onto the request body (:search to rank by relevance, :limit, :includeSubdomains, :sitemap, ...)."
+    (require-string! "url" url)
+    (let* ((body (merge-opts {:url url} (opt-map opts)))
+           (result (firecrawl/request client "POST" "/v2/map" body)))
+      (get result :links (list))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Search
+  ;; -------------------------------------------------------------------------
+
+  (define (firecrawl/search client query . opts)
+    "Search the web for query and return the results map keyed by source ({:web (...) :images (...) :news (...)}), depending on :sources. opts is a map merged onto the request body (:limit, :sources, :country, :location, :scrapeOptions, ...)."
+    (require-string! "query" query)
+    (let* ((body (merge-opts {:query query} (opt-map opts)))
+           (result (firecrawl/request client "POST" "/v2/search" body)))
+      (get result :data {}))))

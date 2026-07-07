@@ -1,0 +1,309 @@
+;; sema-asana — Asana REST API (v1) client: tasks, projects, workspaces, stories
+;;
+;; Auth: personal access token via {:token ...} or the ASANA_ACCESS_TOKEN /
+;; ASANA_TOKEN env vars. All responses are unwrapped from Asana's {"data": ...}
+;; envelope; request bodies are wrapped into it automatically.
+
+(module sema-asana
+  (export asana/client
+          asana/request
+          asana/paginate
+          asana/query-string
+          asana/wrap-body
+          asana/me
+          asana/workspaces
+          asana/projects
+          asana/project
+          asana/tasks
+          asana/task
+          asana/create-task!
+          asana/update-task!
+          asana/complete-task!
+          asana/delete-task!
+          asana/comment!
+          asana/stories
+          asana/sections
+          asana/typeahead)
+
+  (define default-base-url "https://app.asana.com/api/1.0")
+  (define default-timeout 30000)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Private helpers
+  ;; ---------------------------------------------------------------------------
+
+  (define hex-digits "0123456789ABCDEF")
+
+  (define (to-hex2 n)
+    (let ((hi (substring hex-digits (floor (/ n 16)) (+ (floor (/ n 16)) 1)))
+          (lo (substring hex-digits (mod n 16) (+ (mod n 16) 1))))
+      (string-append hi lo)))
+
+  ;; Percent-encode a string for use in a URL component (RFC 3986 unreserved
+  ;; characters pass through untouched).
+  (define (percent-encode s)
+    (let ((chars (map (fn (i) (substring s i (+ i 1))) (range (string-length s)))))
+      (string/join
+        (map (fn (ch)
+               (if (regex/match? #"^[A-Za-z0-9._~-]$" ch)
+                 ch
+                 (string-append "%" (to-hex2 (char->integer (string->char ch))))))
+             chars)
+        "")))
+
+  ;; Query param key: keyword or string.
+  (define (param-key k)
+    (if (keyword? k) (keyword->string k) (str k)))
+
+  ;; Query param value: strings pass through, keywords use their name, booleans
+  ;; become "true"/"false", lists join with commas (e.g. opt_fields).
+  (define (param-value v)
+    (cond
+      ((string? v)  v)
+      ((keyword? v) (keyword->string v))
+      ((= v #t)     "true")
+      ((= v #f)     "false")
+      ((list? v)    (string/join (map param-value v) ","))
+      (#t           (str v))))
+
+  (define (opt-map opts)
+    (if (null? opts) {} (first opts)))
+
+  ;; Raise unless client looks like a client map.
+  (define (check-client fn-name client)
+    (when (or (not (map? client)) (not (string? (get client :token))))
+      (error (format "~a: expected a client map from (asana/client ...) as the first argument — got ~a"
+                     fn-name client))))
+
+  ;; Raise unless gid is a non-empty string.
+  (define (check-gid fn-name what gid)
+    (when (or (not (string? gid)) (= gid ""))
+      (error (format "~a: ~a must be a non-empty string gid — got ~a" fn-name what gid))))
+
+  ;; Extract a human-readable message from a decoded Asana error payload.
+  (define (error-message decoded raw-body)
+    (let ((errs (if (map? decoded) (get decoded :errors) nil)))
+      (if (and (list? errs) (not (empty? errs)) (map? (first errs)))
+        (get (first errs) :message (str (first errs)))
+        (let ((body (str raw-body)))
+          (if (> (string-length body) 200)
+            (substring body 0 200)
+            body)))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (= body ""))
+      nil
+      (try (json/decode body) (catch e nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Client & core request
+  ;; ---------------------------------------------------------------------------
+
+  (define (asana/client . opts)
+    "Build an Asana client map. Options: :token (else ASANA_ACCESS_TOKEN, else ASANA_TOKEN), :base-url (default https://app.asana.com/api/1.0), :timeout ms (default 30000)."
+    (let* ((o     (opt-map opts))
+           (token (or (get o :token)
+                      (env "ASANA_ACCESS_TOKEN")
+                      (env "ASANA_TOKEN"))))
+      (when (or (nil? token) (= token ""))
+        (error "asana/client: no token — pass {:token \"...\"} or set the ASANA_ACCESS_TOKEN (or ASANA_TOKEN) environment variable"))
+      {:token    token
+       :base-url (get o :base-url default-base-url)
+       :timeout  (get o :timeout default-timeout)}))
+
+  (define (asana/query-string params)
+    "Build a URL query string (no leading ?) from a map. Keys are keywords or strings; list values join with commas; booleans become true/false. Returns \"\" for an empty or nil map."
+    (if (or (nil? params) (empty? params))
+      ""
+      (string/join
+        (map (fn (k)
+               (string-append (percent-encode (param-key k))
+                              "="
+                              (percent-encode (param-value (get params k)))))
+             (keys params))
+        "&")))
+
+  (define (asana/wrap-body body)
+    "Wrap a request body into Asana's {:data ...} envelope, exactly as asana/request does before sending."
+    {:data body})
+
+  (define (asana/request client method path . opts)
+    "Make a raw Asana API call — the escape hatch for endpoints without a wrapper. Options: :query map, :body map (wrapped as {:data body}), :raw #t to return the full decoded response instead of the unwrapped :data. Raises on non-2xx with the method, path, status, and Asana's error message."
+    (check-client "asana/request" client)
+    (when (or (not (string? path)) (= path ""))
+      (error (format "asana/request: path must be a non-empty string like \"/users/me\" — got ~a" path)))
+    (let* ((o       (opt-map opts))
+           (query   (get o :query {}))
+           (body    (get o :body))
+           (raw     (get o :raw #f))
+           (m       (string/upper (str method)))
+           (qs      (asana/query-string query))
+           (url     (string-append (get client :base-url default-base-url)
+                                   path
+                                   (if (= qs "") "" (string-append "?" qs))))
+           (headers {"Authorization" (string-append "Bearer " (get client :token))
+                     "Accept"        "application/json"})
+           (req-opts {:headers headers :timeout (get client :timeout default-timeout)})
+           (resp    (if (nil? body)
+                      (http/request m url req-opts)
+                      (http/request m url req-opts (asana/wrap-body body))))
+           (status  (get resp :status))
+           (decoded (decode-body (get resp :body))))
+      (if (and (>= status 200) (< status 300))
+        (if raw decoded (get decoded :data))
+        (error (format "asana: ~a ~a → ~a: ~a"
+                       m path status (error-message decoded (get resp :body)))))))
+
+  (define (asana/paginate client path . opts)
+    "GET a list endpoint and follow next_page offsets, returning the concatenated :data items. Options: :query map, :limit page size (default 50), :max-pages cap (default 10)."
+    (check-client "asana/paginate" client)
+    (let* ((o          (opt-map opts))
+           (limit      (get o :limit 50))
+           (max-pages  (get o :max-pages 10))
+           (base-query (get o :query {})))
+      (let loop ((offset nil) (pages 0) (acc (list)))
+        (if (>= pages max-pages)
+          acc
+          (let* ((q     (let ((q0 (assoc base-query :limit limit)))
+                          (if (nil? offset) q0 (assoc q0 :offset offset))))
+                 ;; :raw — next_page is a sibling of data, so unwrapping first
+                 ;; would lose the pagination cursor.
+                 (resp  (asana/request client "GET" path {:query q :raw #t}))
+                 (items (get resp :data (list)))
+                 (acc2  (append acc items))
+                 (next  (get resp :next_page)))
+            (if (or (nil? next) (nil? (get next :offset)))
+              acc2
+              (loop (get next :offset) (+ pages 1) acc2)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Users & workspaces
+  ;; ---------------------------------------------------------------------------
+
+  (define (asana/me client)
+    "Fetch the authenticated user (GET /users/me)."
+    (asana/request client "GET" "/users/me"))
+
+  (define (asana/workspaces client . opts)
+    "List the workspaces visible to the authenticated user. Options as asana/paginate."
+    (apply asana/paginate client "/workspaces" opts))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Projects
+  ;; ---------------------------------------------------------------------------
+
+  (define (asana/projects client workspace-gid . opts)
+    "List projects in a workspace. Options as asana/paginate (e.g. {:query {:archived #f}})."
+    (check-gid "asana/projects" "workspace-gid" workspace-gid)
+    (let ((o (opt-map opts)))
+      (asana/paginate client "/projects"
+        (assoc o :query (merge {:workspace workspace-gid} (get o :query {}))))))
+
+  (define (asana/project client project-gid . opts)
+    "Fetch a single project by gid. Options: :query (e.g. {:opt_fields \"name,notes\"})."
+    (check-gid "asana/project" "project-gid" project-gid)
+    (asana/request client "GET"
+      (string-append "/projects/" (percent-encode project-gid))
+      (opt-map opts)))
+
+  (define (asana/sections client project-gid . opts)
+    "List the sections of a project. Options as asana/paginate."
+    (check-gid "asana/sections" "project-gid" project-gid)
+    (apply asana/paginate client
+           (string-append "/projects/" (percent-encode project-gid) "/sections")
+           opts))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tasks
+  ;; ---------------------------------------------------------------------------
+
+  (define (asana/tasks client filters . opts)
+    "List tasks. Asana requires either {:project gid} or {:assignee \"me\"|gid :workspace gid}; extra filter keys (e.g. :completed_since, :opt_fields) pass through as query params. Options as asana/paginate."
+    (check-client "asana/tasks" client)
+    (when (not (map? filters))
+      (error (format "asana/tasks: filters must be a map — got ~a" filters)))
+    (let ((project   (get filters :project))
+          (assignee  (get filters :assignee))
+          (workspace (get filters :workspace)))
+      (when (and (nil? project) (or (nil? assignee) (nil? workspace)))
+        (error "asana/tasks: Asana requires either :project, or :assignee together with :workspace — e.g. {:project \"1234\"} or {:assignee \"me\" :workspace \"5678\"}"))
+      (let ((o (opt-map opts)))
+        (asana/paginate client "/tasks"
+          (assoc o :query (merge filters (get o :query {})))))))
+
+  (define (asana/task client task-gid . opts)
+    "Fetch a single task by gid. Options: :query (e.g. {:opt_fields \"name,completed\"})."
+    (check-gid "asana/task" "task-gid" task-gid)
+    (asana/request client "GET"
+      (string-append "/tasks/" (percent-encode task-gid))
+      (opt-map opts)))
+
+  (define (asana/create-task! client fields)
+    "Create a task (POST /tasks). fields needs :name plus a location — :workspace, :projects (list of gids), or :parent. Returns the created task."
+    (check-client "asana/create-task!" client)
+    (when (not (map? fields))
+      (error (format "asana/create-task!: fields must be a map — got ~a" fields)))
+    (let ((name (get fields :name)))
+      (when (or (not (string? name)) (= name ""))
+        (error "asana/create-task!: fields must include a non-empty :name")))
+    (when (and (nil? (get fields :workspace))
+               (nil? (get fields :projects))
+               (nil? (get fields :parent)))
+      (error "asana/create-task!: Asana needs a location — include :workspace, :projects (list of project gids), or :parent"))
+    (asana/request client "POST" "/tasks" {:body fields}))
+
+  (define (asana/update-task! client task-gid fields)
+    "Update a task's fields (PUT /tasks/{gid}). Returns the updated task."
+    (check-gid "asana/update-task!" "task-gid" task-gid)
+    (when (not (map? fields))
+      (error (format "asana/update-task!: fields must be a map — got ~a" fields)))
+    (asana/request client "PUT"
+      (string-append "/tasks/" (percent-encode task-gid))
+      {:body fields}))
+
+  (define (asana/complete-task! client task-gid)
+    "Mark a task complete. Returns the updated task."
+    (asana/update-task! client task-gid {:completed #t}))
+
+  (define (asana/delete-task! client task-gid)
+    "Delete a task (DELETE /tasks/{gid}). Returns Asana's empty data record."
+    (check-gid "asana/delete-task!" "task-gid" task-gid)
+    (asana/request client "DELETE"
+      (string-append "/tasks/" (percent-encode task-gid))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stories (comments)
+  ;; ---------------------------------------------------------------------------
+
+  (define (asana/comment! client task-gid text)
+    "Add a comment to a task (POST /tasks/{gid}/stories). Returns the created story."
+    (check-gid "asana/comment!" "task-gid" task-gid)
+    (when (or (not (string? text)) (= text ""))
+      (error (format "asana/comment!: text must be a non-empty string — got ~a" text)))
+    (asana/request client "POST"
+      (string-append "/tasks/" (percent-encode task-gid) "/stories")
+      {:body {:text text}}))
+
+  (define (asana/stories client task-gid . opts)
+    "List a task's stories (comments and activity). Options as asana/paginate."
+    (check-gid "asana/stories" "task-gid" task-gid)
+    (apply asana/paginate client
+           (string-append "/tasks/" (percent-encode task-gid) "/stories")
+           opts))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Typeahead
+  ;; ---------------------------------------------------------------------------
+
+  (define (asana/typeahead client workspace-gid resource-type query . opts)
+    "Search a workspace with the typeahead endpoint. resource-type is one of \"task\", \"project\", \"user\", \"tag\", \"team\", \"portfolio\", \"goal\", \"custom_field\". Options: :query map for extra params (e.g. {:count 5})."
+    (check-gid "asana/typeahead" "workspace-gid" workspace-gid)
+    (when (or (not (string? resource-type)) (= resource-type ""))
+      (error (format "asana/typeahead: resource-type must be a non-empty string like \"task\" — got ~a" resource-type)))
+    (when (not (string? query))
+      (error (format "asana/typeahead: query must be a string — got ~a" query)))
+    (let ((o (opt-map opts)))
+      (asana/request client "GET"
+        (string-append "/workspaces/" (percent-encode workspace-gid) "/typeahead")
+        {:query (merge {:resource_type resource-type :query query}
+                       (get o :query {}))}))))

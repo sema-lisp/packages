@@ -1,0 +1,159 @@
+;; sema-replicate — Replicate HTTP API client for running models and predictions
+;;
+;; A client is a plain map built by (replicate/client ...) and passed as the
+;; first argument to every call. Responses are JSON-decoded into keyword-keyed
+;; maps; non-2xx statuses raise an error carrying method, path, status, and the
+;; API's own error message. (replicate/request ...) is the raw escape hatch for
+;; endpoints the wrappers don't cover.
+;;
+;; A prediction runs asynchronously: create it, then poll until it reaches a
+;; terminal status (succeeded / failed / canceled). replicate/run does that loop
+;; for you and returns the output, which is usually a URL or a list of URLs —
+;; download those with (http/get url {:as :bytes}).
+
+(module sema-replicate
+  (export replicate/client
+          replicate/request
+          replicate/create-prediction
+          replicate/get-prediction
+          replicate/run
+          replicate/cancel!
+          replicate/done?
+          replicate/output)
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (replicate/client . opts)
+    "Build a Replicate API client map. Options: :api-key (default: REPLICATE_API_TOKEN env var), :base-url (default \"https://api.replicate.com/v1\"), :timeout in ms (default 60000). Errors if no API token is found."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (token (or (get o :api-key) (env "REPLICATE_API_TOKEN"))))
+      (when (nil? token)
+        (error "replicate/client: no API token — pass {:api-key \"...\"} or set the REPLICATE_API_TOKEN environment variable"))
+      {:token token
+       :base-url (string/chop-end (get o :base-url "https://api.replicate.com/v1") "/")
+       :timeout (get o :timeout 60000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: request plumbing
+  ;; -------------------------------------------------------------------------
+
+  (define (opt-map opts-list)
+    (if (null? opts-list) {} (first opts-list)))
+
+  (define (client-headers client)
+    {"Authorization" (string-append "Bearer " (get client :token))
+     "Content-Type" "application/json"
+     "User-Agent" "sema-replicate"})
+
+  ;; Path may be an API path ("/predictions") or a full URL (e.g. a urls.get link).
+  (define (build-url client path)
+    (if (string/starts-with? path "http")
+      path
+      (string-append (get client :base-url) (string/ensure-start path "/"))))
+
+  ;; Best error message we can extract from a failed response body. Replicate
+  ;; errors are typically {"detail": "..."} or {"title": "...", "detail": "..."}.
+  (define (api-error-message body)
+    (let ((decoded (try (json/decode body) (catch e nil))))
+      (cond
+        ((and (map? decoded) (contains? decoded :detail)) (get decoded :detail))
+        ((and (map? decoded) (contains? decoded :title)) (get decoded :title))
+        ((nil? body) "unknown error")
+        (#t (string/take (string/trim body) 200)))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (string/empty? (string/trim body)))
+      {}
+      (json/decode body)))
+
+  (define (replicate/request client method path body)
+    "Make a raw Replicate API request. method is \"GET\"/\"POST\"/..., path an API path (\"/predictions\") or full URL. body is a map (auto-JSON) or nil for no body. Returns the decoded JSON map ({} for empty bodies); raises on non-2xx with method, path, status, and the API's error message."
+    (let* ((url (build-url client path))
+           (opts {:headers (client-headers client) :timeout (get client :timeout)})
+           (resp (if (nil? body)
+                   (http/request method url opts)
+                   (http/request method url opts body)))
+           (status (get resp :status))
+           (rbody (get resp :body)))
+      (if (and (>= status 200) (< status 300))
+        (decode-body rbody)
+        (error (format "replicate: ~a ~a → ~a: ~a"
+                       method path status (api-error-message rbody))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Predictions
+  ;; -------------------------------------------------------------------------
+
+  (define (replicate/create-prediction client version input . opts)
+    "Start a prediction for a model version. version is a model version id string; input is a map of that model's inputs. Options: :webhook (URL to notify) and :webhook-events-filter (list of \"start\"/\"output\"/\"logs\"/\"completed\"). Returns the created prediction map ({:id :status :urls ...}); the prediction runs asynchronously — poll it with replicate/get-prediction or use replicate/run."
+    (when (not (string? version))
+      (error "replicate/create-prediction: version must be a model version id string"))
+    (when (not (map? input))
+      (error "replicate/create-prediction: input must be a map of model inputs"))
+    (let* ((o (opt-map opts))
+           (base {:version version :input input})
+           (b1 (if (get o :webhook) (assoc base :webhook (get o :webhook)) base))
+           (b2 (if (get o :webhook-events-filter)
+                 (assoc b1 :webhook_events_filter (get o :webhook-events-filter))
+                 b1)))
+      (replicate/request client "POST" "/predictions" b2)))
+
+  (define (replicate/get-prediction client id)
+    "Fetch a prediction by id (GET /predictions/{id}). Returns the prediction map, including its current :status and (once succeeded) its :output."
+    (when (not (string? id))
+      (error "replicate/get-prediction: id must be a prediction id string"))
+    (replicate/request client "GET" (string-append "/predictions/" id) nil))
+
+  (define (replicate/cancel! client id)
+    "Cancel a running prediction by id (POST /predictions/{id}/cancel). Returns the updated prediction map."
+    (when (not (string? id))
+      (error "replicate/cancel!: id must be a prediction id string"))
+    (replicate/request client "POST" (string-append "/predictions/" id "/cancel") nil))
+
+  ;; -------------------------------------------------------------------------
+  ;; Prediction status helpers (pure, no I/O)
+  ;; -------------------------------------------------------------------------
+
+  (define terminal-statuses (list "succeeded" "failed" "canceled"))
+
+  (define (replicate/done? prediction)
+    "Return #t when a prediction map has reached a terminal status (succeeded, failed, or canceled)."
+    (and (map? prediction)
+         (any #(equal? % (get prediction :status)) terminal-statuses)))
+
+  (define (replicate/output prediction)
+    "Extract the :output of a prediction map — usually a URL or a list of URLs. nil until the prediction has produced output. Download URLs with (http/get url {:as :bytes})."
+    (get prediction :output))
+
+  ;; -------------------------------------------------------------------------
+  ;; Run: create + poll to completion
+  ;; -------------------------------------------------------------------------
+
+  (define (replicate/run client version input . opts)
+    "Create a prediction and poll until it finishes, then return its :output (usually a URL or list of URLs). Options: :interval poll delay in ms (default 1000), :max-polls poll cap before timing out (default 300), plus :webhook / :webhook-events-filter passed through to create. Errors if the prediction fails, is canceled, or does not finish within :max-polls."
+    (let* ((o (opt-map opts))
+           (interval (get o :interval 1000))
+           (max-polls (get o :max-polls 300))
+           (created (replicate/create-prediction client version input o))
+           (id (get created :id)))
+      (when (nil? id)
+        (error "replicate/run: create-prediction returned no prediction id"))
+      (let loop ((prediction created) (polls-left max-polls))
+        (let ((status (get prediction :status)))
+          (cond
+            ((equal? status "succeeded")
+             (replicate/output prediction))
+            ((equal? status "failed")
+             (error (format "replicate: prediction ~a failed — ~a"
+                            id (or (get prediction :error) "unknown error"))))
+            ((equal? status "canceled")
+             (error (format "replicate: prediction ~a was canceled" id)))
+            ((<= polls-left 0)
+             (error (format "replicate: prediction ~a did not finish within ~a polls — increase :max-polls or :interval"
+                            id max-polls)))
+            (#t
+             (begin
+               (sleep interval)
+               (loop (replicate/get-prediction client id) (- polls-left 1))))))))))

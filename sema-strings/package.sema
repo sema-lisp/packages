@@ -1,0 +1,254 @@
+;; sema-strings — case conversion, slugs, padding, wrapping, and string
+;; distance utilities. Modeled on camel-snake-kebab, s.el, and cuerdas, but
+;; deliberately covering only what the Sema stdlib lacks: the stdlib already
+;; ships string/camel-case, string/kebab-case, string/snake-case,
+;; string/pascal-case, string/capitalize, string/title-case, string/headline,
+;; string/pad-left, string/pad-right, string/lines, string/words,
+;; string/word-wrap, string/empty?, and string/number? — none of those are
+;; duplicated here.
+;;
+;; Unicode: lengths and slices count Unicode scalar values (codepoints), same
+;; as string-length/substring — (string-length "æ") is 1, but a ZWJ emoji
+;; sequence counts per codepoint and display width may differ. For terminal
+;; column layout use the stdlib's string/width instead.
+
+(module sema-strings
+  (export str/constant
+          str/human
+          str/slug
+          str/pad-center
+          str/truncate
+          str/wrap
+          str/levenshtein
+          str/blank?
+          str/numeric?
+          str/unlines
+          str/ordinal
+          str/pluralize)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private helpers
+  ;; -------------------------------------------------------------------------
+
+  (define (check-string! who s)
+    (when (not (string? s))
+      (error (format "~a: expected a string — got ~a" who s))))
+
+  ;; Tokenize an identifier into lowercase words. Delegates to the stdlib's
+  ;; string/words, which splits on "-", "_", spaces, "." and camelCase
+  ;; boundaries including acronym runs ("HTTPServer" → ("HTTP" "Server")).
+  (define (words-of s)
+    (map string/lower (string/words s)))
+
+  ;; Latin transliteration table for str/slug (lowercase keys — input is
+  ;; lowercased first). Norwegian-friendly: æ→ae, ø→o, å→a.
+  (define translit-table
+    (list (list "æ" "ae") (list "ø" "o")  (list "å" "a")
+          (list "ä" "a")  (list "ö" "o")  (list "ü" "u")
+          (list "á" "a")  (list "à" "a")  (list "â" "a")  (list "ã" "a")
+          (list "é" "e")  (list "è" "e")  (list "ê" "e")  (list "ë" "e")
+          (list "í" "i")  (list "ì" "i")  (list "î" "i")  (list "ï" "i")
+          (list "ó" "o")  (list "ò" "o")  (list "ô" "o")  (list "õ" "o")
+          (list "ú" "u")  (list "ù" "u")  (list "û" "u")
+          (list "ý" "y")  (list "ÿ" "y")
+          (list "ñ" "n")  (list "ç" "c")  (list "ß" "ss")
+          (list "œ" "oe") (list "ð" "d")  (list "þ" "th") (list "đ" "d")
+          (list "ł" "l")  (list "š" "s")  (list "ž" "z")))
+
+  (define (transliterate s)
+    (foldl (fn (acc pair)
+             (string/replace acc (first pair) (first (rest pair))))
+           s
+           translit-table))
+
+  ;; -------------------------------------------------------------------------
+  ;; Case conversion (only the shapes the stdlib lacks)
+  ;; -------------------------------------------------------------------------
+
+  (define (str/constant s)
+    "Convert an identifier to CONSTANT_CASE: \"foo-bar\" → \"FOO_BAR\"."
+    (check-string! "str/constant" s)
+    (string/join (map string/upper (string/words s)) "_"))
+
+  (define (str/human s)
+    "Convert an identifier to a human sentence: \"foo-bar\" → \"Foo bar\".
+Only the first word is capitalized; acronyms are lowercased like any word."
+    (check-string! "str/human" s)
+    (let ((ws (words-of s)))
+      (if (null? ws)
+        ""
+        (string/join (cons (string/capitalize (first ws)) (rest ws)) " "))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Slugs
+  ;; -------------------------------------------------------------------------
+
+  (define (str/slug s)
+    "Turn a string into a URL slug: lowercase, transliterate common accented
+Latin characters (æ→ae, ø→o, å→a, é→e, ü→u, ß→ss, ...), replace every other
+non-alphanumeric run with a single hyphen, and trim leading/trailing hyphens.
+Characters outside the transliteration table (CJK, emoji) are dropped."
+    (check-string! "str/slug" s)
+    (let* ((lowered  (transliterate (string/lower s)))
+           (hyphened (regex/replace-all #"[^a-z0-9]+" "-" lowered))
+           (trimmed  (regex/replace-all #"^-+" "" (regex/replace-all #"-+$" "" hyphened))))
+      trimmed))
+
+  ;; -------------------------------------------------------------------------
+  ;; Padding & layout
+  ;; -------------------------------------------------------------------------
+
+  (define (str/pad-center s width . rest)
+    "Center s in a field of width characters, padding with char (default \" \").
+When the padding is uneven the extra character goes on the right. Returns s
+unchanged if it is already width characters or longer. Complements the
+stdlib's string/pad-left and string/pad-right."
+    (check-string! "str/pad-center" s)
+    (let ((pad (if (null? rest) " " (first rest))))
+      (when (or (not (string? pad)) (not (= 1 (string-length pad))))
+        (error (format "str/pad-center: pad must be a single-character string — got ~a" pad)))
+      (let ((len (string-length s)))
+        (if (>= len width)
+          s
+          (let* ((total (- width len))
+                 (left  (floor (/ total 2)))
+                 (right (- total left)))
+            (string-append (string/repeat pad left) s (string/repeat pad right)))))))
+
+  (define (str/truncate s max-len . opts)
+    "Truncate s to at most max-len characters, appending an omission marker.
+Options map: :omission (default \"…\"). The omission counts toward max-len, so
+the result never exceeds it; if the omission alone is max-len or longer, a
+prefix of the omission is returned."
+    (check-string! "str/truncate" s)
+    (when (or (not (integer? max-len)) (< max-len 0))
+      (error (format "str/truncate: max-len must be a non-negative integer — got ~a" max-len)))
+    (let* ((o        (if (null? opts) {} (first opts)))
+           (omission (get o :omission "…"))
+           (len      (string-length s))
+           (olen     (string-length omission)))
+      (cond
+        ((<= len max-len) s)
+        ((<= max-len olen) (substring omission 0 max-len))
+        (#t (string-append (substring s 0 (- max-len olen)) omission)))))
+
+  (define (str/wrap s width)
+    "Word-wrap s to lines of at most width characters, joined with \\n.
+Splits on whitespace runs; a word longer than width is kept unbroken on its
+own line (the line then exceeds width). Distinct from the stdlib's
+string/word-wrap, which returns a list of lines and hard-breaks long words."
+    (check-string! "str/wrap" s)
+    (when (or (not (integer? width)) (< width 1))
+      (error (format "str/wrap: width must be a positive integer — got ~a" width)))
+    (let ((trimmed (string/trim s)))
+      (if (= trimmed "")
+        ""
+        (let* ((ws  (regex/split #"\s+" trimmed))
+               (res (foldl
+                      (fn (st w)
+                        (let ((line (get st :line)))
+                          (cond
+                            ((= line "")
+                             {:line w :lines (get st :lines)})
+                            ((<= (+ (string-length line) 1 (string-length w)) width)
+                             {:line (string-append line " " w) :lines (get st :lines)})
+                            (#t
+                             {:line w :lines (cons line (get st :lines))}))))
+                      {:line "" :lines (list)}
+                      ws)))
+          (string/join (reverse (cons (get res :line) (get res :lines))) "\n")))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Distance
+  ;; -------------------------------------------------------------------------
+
+  (define (str/levenshtein a b)
+    "Compute the Levenshtein edit distance between a and b (in characters).
+Iterative two-row dynamic programming — safe for long strings."
+    (check-string! "str/levenshtein" a)
+    (check-string! "str/levenshtein" b)
+    (let ((as (string/chars a))
+          (bs (string/chars b)))
+      (cond
+        ((= a b) 0)
+        ((null? as) (length bs))
+        ((null? bs) (length as))
+        (#t
+         (let ((final (foldl
+                        (fn (state ca)
+                          (let* ((prev (get state :row))
+                                 (i    (+ 1 (get state :i)))
+                                 ;; Walk b, carrying left (new row's previous
+                                 ;; cell) and diag (old row's previous cell).
+                                 (res  (foldl
+                                         (fn (st pair)
+                                           (let* ((cb   (first pair))
+                                                  (pj   (first (rest pair)))
+                                                  (left (get st :left))
+                                                  (diag (get st :diag))
+                                                  (sub  (if (char=? ca cb) diag (+ diag 1)))
+                                                  (new  (min (+ left 1) (+ pj 1) sub)))
+                                             {:left new :diag pj :acc (cons new (get st :acc))}))
+                                         {:left i :diag (first prev) :acc (list i)}
+                                         (map list bs (rest prev)))))
+                            {:row (reverse (get res :acc)) :i i}))
+                        {:row (range 0 (+ 1 (length bs))) :i 0}
+                        as)))
+           (last (get final :row)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Predicates
+  ;; -------------------------------------------------------------------------
+
+  (define (str/blank? s)
+    "Test if s is nil, empty, or whitespace-only."
+    (if (nil? s)
+      #t
+      (begin
+        (check-string! "str/blank?" s)
+        (= "" (string/trim s)))))
+
+  (define (str/numeric? s)
+    "Test if s consists entirely of ASCII digits 0-9 (at least one).
+Stricter than the stdlib's string/number?, which accepts \"3.14\" and \"-2\"."
+    (check-string! "str/numeric?" s)
+    (regex/match? #"^[0-9]+$" s))
+
+  ;; -------------------------------------------------------------------------
+  ;; Lines
+  ;; -------------------------------------------------------------------------
+
+  (define (str/unlines lines)
+    "Join a list of strings with newlines — the inverse of the stdlib's
+string/lines (up to a trailing newline)."
+    (when (not (list? lines))
+      (error (format "str/unlines: expected a list of strings — got ~a" lines)))
+    (string/join lines "\n"))
+
+  ;; -------------------------------------------------------------------------
+  ;; Inflection (naive, English-only)
+  ;; -------------------------------------------------------------------------
+
+  (define (str/ordinal n)
+    "Format an integer with its English ordinal suffix: 1 → \"1st\", 12 → \"12th\"."
+    (when (not (integer? n))
+      (error (format "str/ordinal: expected an integer — got ~a" n)))
+    (let* ((m100   (mod (abs n) 100))
+           (m10    (mod (abs n) 10))
+           (suffix (cond
+                     ((and (>= m100 11) (<= m100 13)) "th")
+                     ((= m10 1) "st")
+                     ((= m10 2) "nd")
+                     ((= m10 3) "rd")
+                     (#t "th"))))
+      (string-append (str n) suffix)))
+
+  (define (str/pluralize n word . rest)
+    "Format a count with a naively pluralized noun: (str/pluralize 3 \"file\")
+→ \"3 files\". Uses word for n = 1 and plural (default word + \"s\") otherwise.
+Pass an explicit plural for irregular nouns: (str/pluralize 2 \"person\" \"people\").
+No inflection rules beyond appending \"s\" — this is deliberately naive."
+    (check-string! "str/pluralize" word)
+    (let ((plural (if (null? rest) (string-append word "s") (first rest))))
+      (check-string! "str/pluralize" plural)
+      (format "~a ~a" n (if (= n 1) word plural)))))

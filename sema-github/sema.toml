@@ -1,0 +1,8 @@
+[package]
+name = "sema-github"
+version = "0.1.0"
+description = "GitHub REST API v3 client with pagination and typed errors"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

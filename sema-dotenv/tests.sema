@@ -1,0 +1,205 @@
+;; Tests for sema-dotenv — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Fixture helper: write content to a temp .env file, call f with the path,
+;; delete the file, return f's result.
+(define fixture-path "./.sema-dotenv-test.env")
+
+(define (with-env-file content f)
+  (file/write fixture-path content)
+  (let ((result (f fixture-path)))
+    (file/delete fixture-path)
+    result))
+
+;; --- dotenv/parse ------------------------------------------------------------
+
+(define (parse-basic)
+  (test/assert-equal {"A" "1" "B" "two"} (dotenv/parse "A=1\nB=two")))
+
+(define (parse-skips-comments-and-blanks)
+  (test/assert-equal {"A" "1"} (dotenv/parse "# comment\n\nA=1\n  # indented comment\n")))
+
+(define (parse-export-prefix)
+  (test/assert-equal {"A" "1"} (dotenv/parse "export A=1")))
+
+(define (parse-value-with-equals-splits-on-first)
+  (test/assert-equal {"URL" "postgres://u:p@h/db?sslmode=require"}
+    (dotenv/parse "URL=postgres://u:p@h/db?sslmode=require"))
+  (test/assert-equal {"EXPR" "a=b=c"} (dotenv/parse "EXPR=a=b=c")))
+
+(define (parse-empty-value)
+  (test/assert-equal {"EMPTY" ""} (dotenv/parse "EMPTY=")))
+
+(define (parse-trims-spaces-around-equals)
+  (test/assert-equal {"KEY" "value"} (dotenv/parse "  KEY  =  value  ")))
+
+(define (parse-crlf-line-endings)
+  (test/assert-equal {"A" "1" "B" "2"} (dotenv/parse "A=1\r\nB=2\r\n")))
+
+(define (parse-double-quoted)
+  (test/assert-equal {"MSG" "hello world"} (dotenv/parse "MSG=\"hello world\"")))
+
+(define (parse-single-quoted)
+  (test/assert-equal {"MSG" "it's here"} (dotenv/parse "MSG=\"it's here\""))
+  (test/assert-equal {"MSG" "say \"hi\""} (dotenv/parse "MSG='say \"hi\"'")))
+
+(define (parse-quoted-preserves-hash-and-spaces)
+  (test/assert-equal {"SECRET" "p#ss word "} (dotenv/parse "SECRET=\"p#ss word \"")))
+
+(define (parse-quoted-with-trailing-comment)
+  (test/assert-equal {"KEY" "value"} (dotenv/parse "KEY=\"value\" # comment")))
+
+(define (parse-unquoted-inline-comment-stripped)
+  (test/assert-equal {"KEY" "value"} (dotenv/parse "KEY=value # comment")))
+
+(define (parse-hash-without-space-is-part-of-value)
+  (test/assert-equal {"COLOR" "#ff0000"} (dotenv/parse "COLOR=#ff0000"))
+  (test/assert-equal {"PASS" "abc#def"} (dotenv/parse "PASS=abc#def")))
+
+(define (parse-comment-only-value-is-empty)
+  (test/assert-equal {"KEY" ""} (dotenv/parse "KEY= # just a note")))
+
+(define (parse-skips-malformed-lines)
+  (test/assert-equal {"A" "1"} (dotenv/parse "A=1\nNOEQUALS\n=nokey")))
+
+(define (parse-unterminated-quote-kept-literal)
+  (test/assert-equal {"KEY" "\"unterminated"} (dotenv/parse "KEY=\"unterminated")))
+
+(define (parse-last-duplicate-wins)
+  (test/assert-equal {"A" "2"} (dotenv/parse "A=1\nA=2")))
+
+(define (parse-empty-content)
+  (test/assert-equal {} (dotenv/parse "")))
+
+(define (parse-strips-leading-bom)
+  (let ((bom (char->string (integer->char 65279))))
+    (test/assert-equal {"A" "1" "B" "2"}
+      (dotenv/parse (string-append bom "A=1\nB=2")))
+    ;; ...also when reading a BOM-prefixed file from disk
+    (test/assert-equal {"FIRST" "1"}
+      (with-env-file (string-append bom "FIRST=1\n") dotenv/read))))
+
+(define (parse-many-lines-stays-fast)
+  ;; 5k lines should parse well under two seconds (guards against
+  ;; accidental quadratic behavior in map construction).
+  (let* ((content (string/join (map (fn (i) (format "KEY_~a=value_~a" i i))
+                                    (range 5000))
+                               "\n"))
+         (start (time/now-ms))
+         (parsed (dotenv/parse content)))
+    (test/assert-equal 5000 (count parsed))
+    (test/assert-equal "value_4999" (get parsed "KEY_4999"))
+    (test/assert-true (< (- (time/now-ms) start) 2000))))
+
+;; --- dotenv/read / dotenv/load -------------------------------------------------
+
+(define (read-parses-file)
+  (test/assert-equal {"FILE_KEY" "file-value"}
+    (with-env-file "FILE_KEY=file-value\n" dotenv/read)))
+
+(define (read-missing-file-throws)
+  (test/assert-throws (fn () (dotenv/read "./no-such-file.env"))))
+
+(define (load-sets-env-vars)
+  (with-env-file "SEMA_DOTENV_T1=hello\n"
+    (fn (path)
+      (dotenv/load path)
+      (test/assert-equal "hello" (env "SEMA_DOTENV_T1")))))
+
+(define (load-does-not-override-by-default)
+  (sys/set-env "SEMA_DOTENV_T2" "original")
+  (with-env-file "SEMA_DOTENV_T2=from-file\n"
+    (fn (path)
+      (let ((vars (dotenv/load path)))
+        (test/assert-equal "original" (env "SEMA_DOTENV_T2"))
+        ;; ... but the parsed map still has the file's value
+        (test/assert-equal "from-file" (get vars "SEMA_DOTENV_T2"))))))
+
+(define (load-override-option)
+  (sys/set-env "SEMA_DOTENV_T3" "original")
+  (with-env-file "SEMA_DOTENV_T3=from-file\n"
+    (fn (path)
+      (dotenv/load path {:override #t})
+      (test/assert-equal "from-file" (env "SEMA_DOTENV_T3")))))
+
+(define (load-returns-parsed-map)
+  (test/assert-equal {"SEMA_DOTENV_T4" "x"}
+    (with-env-file "SEMA_DOTENV_T4=x\n" dotenv/load)))
+
+(define (load-missing-file-throws)
+  (test/assert-throws (fn () (dotenv/load "./no-such-file.env"))))
+
+(define (load-if-exists-missing-returns-empty)
+  (test/assert-equal {} (dotenv/load-if-exists "./no-such-file.env")))
+
+(define (load-if-exists-loads-when-present)
+  (with-env-file "SEMA_DOTENV_T5=present\n"
+    (fn (path)
+      (test/assert-equal {"SEMA_DOTENV_T5" "present"} (dotenv/load-if-exists path))
+      (test/assert-equal "present" (env "SEMA_DOTENV_T5")))))
+
+;; --- dotenv/get / dotenv/require ---------------------------------------------
+
+(define (get-returns-value-when-set)
+  (sys/set-env "SEMA_DOTENV_T6" "set")
+  (test/assert-equal "set" (dotenv/get "SEMA_DOTENV_T6" "fallback")))
+
+(define (get-returns-default-when-missing)
+  (test/assert-equal "fallback" (dotenv/get "SEMA_DOTENV_MISSING" "fallback")))
+
+(define (get-returns-nil-without-default)
+  (test/assert-equal nil (dotenv/get "SEMA_DOTENV_MISSING")))
+
+(define (require-passes-when-all-set)
+  (sys/set-env "SEMA_DOTENV_T7" "a")
+  (sys/set-env "SEMA_DOTENV_T8" "b")
+  (dotenv/require "SEMA_DOTENV_T7" "SEMA_DOTENV_T8")
+  (test/assert-true #t))
+
+(define (require-throws-and-names-missing)
+  (sys/set-env "SEMA_DOTENV_T9" "a")
+  (test/assert-throws
+    (fn () (dotenv/require "SEMA_DOTENV_T9" "SEMA_DOTENV_MISSING_A" "SEMA_DOTENV_MISSING_B")))
+  (try
+    (dotenv/require "SEMA_DOTENV_MISSING_A")
+    (catch e
+      (test/assert-contains (get e :message) "SEMA_DOTENV_MISSING_A"))))
+
+(test/run!
+  parse-basic
+  parse-skips-comments-and-blanks
+  parse-export-prefix
+  parse-value-with-equals-splits-on-first
+  parse-empty-value
+  parse-trims-spaces-around-equals
+  parse-crlf-line-endings
+  parse-double-quoted
+  parse-single-quoted
+  parse-quoted-preserves-hash-and-spaces
+  parse-quoted-with-trailing-comment
+  parse-unquoted-inline-comment-stripped
+  parse-hash-without-space-is-part-of-value
+  parse-comment-only-value-is-empty
+  parse-skips-malformed-lines
+  parse-unterminated-quote-kept-literal
+  parse-last-duplicate-wins
+  parse-empty-content
+  parse-strips-leading-bom
+  parse-many-lines-stays-fast
+  read-parses-file
+  read-missing-file-throws
+  load-sets-env-vars
+  load-does-not-override-by-default
+  load-override-option
+  load-returns-parsed-map
+  load-missing-file-throws
+  load-if-exists-missing-returns-empty
+  load-if-exists-loads-when-present
+  get-returns-value-when-set
+  get-returns-nil-without-default
+  get-returns-default-when-missing
+  require-passes-when-all-set
+  require-throws-and-names-missing)

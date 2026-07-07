@@ -1,0 +1,196 @@
+;; sema-validate — schema validation for maps and data structures
+;;
+;; A spec map pairs keys with either a bare predicate ({:name string?}), a
+;; validator built by the validate/* constructors, or a nested spec map.
+;; Validator maps have the shape {:check fn :message str :required? bool :nested map-or-nil}.
+
+(module sema-validate
+  (export validate/required
+          validate/optional
+          validate/one-of
+          validate/all-of
+          validate/list-of
+          validate/matches
+          validate/in-range
+          validate/min-length
+          validate/max-length
+          validate/schema
+          validate/errors
+          validate/valid?
+          validate/assert!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Private helpers
+  ;; ---------------------------------------------------------------------------
+
+  (define (validator? v)
+    (and (map? v) (contains? v :check)))
+
+  ;; "<native-fn string?>" / "<lambda adult?>" → "string?" / "adult?"
+  (define (pred-name p)
+    (let ((s (str p)))
+      (if (and (string/starts-with? s "<")
+               (string/ends-with? s ">")
+               (string/contains? s " "))
+        (last (string/split (substring s 1 (- (string-length s) 1)) " "))
+        s)))
+
+  (define (check-fn-of v)  (if (validator? v) (get v :check) v))
+
+  ;; Short description for use inside composite messages ("expected all-of: ...").
+  (define (message-of v)
+    (if (validator? v)
+      (string/chop-start (get v :message) "expected ")
+      (pred-name v)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validator constructors
+  ;; ---------------------------------------------------------------------------
+
+  (define (validate/required pred)
+    "Mark a field as required. pred is a predicate, validator, or nested spec map."
+    (cond
+      ((validator? pred) (assoc pred :required? #t))
+      ((map? pred) (hash-map :check nil :message nil :required? #t :nested pred))
+      (#t (hash-map :check pred :message (string-append "expected " (pred-name pred))
+                    :required? #t :nested nil))))
+
+  (define (validate/optional pred)
+    "Mark a field as optional: absent is fine, present values must still match.
+     pred is a predicate, validator, or nested spec map."
+    (cond
+      ((validator? pred) (assoc pred :required? #f))
+      ((map? pred) (hash-map :check nil :message nil :required? #f :nested pred))
+      (#t (hash-map :check pred :message (string-append "expected " (pred-name pred))
+                    :required? #f :nested nil))))
+
+  (define (validate/one-of . values)
+    "Value must equal one of the given values."
+    (hash-map
+      :check   (fn (v) (any #(equal? % v) values))
+      :message (string-append "expected one-of: " (string/join (map str values) ", "))
+      :required? #t
+      :nested  nil))
+
+  (define (validate/all-of . preds)
+    "Value must satisfy every given predicate or validator."
+    (hash-map
+      :check   (fn (v) (every (fn (p) ((check-fn-of p) v)) preds))
+      :message (string-append "expected all-of: "
+                              (string/join (map message-of preds) ", "))
+      :required? #t
+      :nested  nil))
+
+  (define (validate/list-of pred)
+    "Value must be a list whose every element matches the predicate or validator."
+    (hash-map
+      :check   (fn (v) (and (list? v) (every (check-fn-of pred) v)))
+      :message (string-append "expected list-of: " (message-of pred))
+      :required? #t
+      :nested  nil))
+
+  (define (validate/matches pattern)
+    "Value must be a string matching the given regex pattern."
+    (hash-map
+      :check   (fn (v) (and (string? v) (regex/match? pattern v)))
+      :message (string-append "expected string matching " (str pattern))
+      :required? #t
+      :nested  nil))
+
+  (define (validate/in-range lo hi)
+    "Value must be a number within the inclusive range [lo, hi]."
+    (hash-map
+      :check   (fn (v) (and (number? v) (>= v lo) (<= v hi)))
+      :message (format "expected in-range ~a ~a" lo hi)
+      :required? #t
+      :nested  nil))
+
+  (define (validate/min-length n)
+    "Value must be a string or list with at least n characters/elements."
+    (hash-map
+      :check   (fn (v) (cond ((string? v) (>= (string-length v) n))
+                             ((list? v)   (>= (length v) n))
+                             (#t #f)))
+      :message (format "expected min-length ~a" n)
+      :required? #t
+      :nested  nil))
+
+  (define (validate/max-length n)
+    "Value must be a string or list with at most n characters/elements."
+    (hash-map
+      :check   (fn (v) (cond ((string? v) (<= (string-length v) n))
+                             ((list? v)   (<= (length v) n))
+                             (#t #f)))
+      :message (format "expected max-length ~a" n)
+      :required? #t
+      :nested  nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Normalization: raw spec value → validator map
+  ;; ---------------------------------------------------------------------------
+
+  (define (normalize-spec spec)
+    (cond
+      ((validator? spec) spec)                                                 ; validator (incl. nested from required/optional)
+      ((map? spec) (hash-map :check nil :message nil :required? #t :nested spec)) ; bare nested spec map
+      (#t (hash-map :check spec :message (string-append "expected " (pred-name spec))
+                    :required? #t :nested nil))))                              ; bare predicate
+
+  ;; ---------------------------------------------------------------------------
+  ;; Schema creation & validation
+  ;; ---------------------------------------------------------------------------
+
+  (define (validate/schema spec)
+    "Create a schema from a spec map."
+    (hash-map :spec spec))
+
+  (define (collect-errors spec data path)
+    (let ((result '()))
+      (for-each (fn (key)
+        (let* ((raw      (get spec key))
+               (val-spec (normalize-spec raw))
+               (req?     (get val-spec :required?))
+               (check    (get val-spec :check))
+               (msg      (get val-spec :message))
+               (nested   (get val-spec :nested))
+               (present  (contains? data key))
+               (value    (if present (get data key) nil))
+               (cur-path (append path (list key))))
+          (cond
+            ((and (not present) req?)
+             (set! result (append result (list (hash-map :path cur-path :message "required field missing" :value nil)))))
+            ((not present) nil)
+            ((not (nil? nested))
+             (if (map? value)
+               (set! result (append result (collect-errors nested value cur-path)))
+               (set! result (append result (list (hash-map :path cur-path :message "expected a map" :value value))))))
+            ((and (not (nil? check)) (not (check value)))
+             (set! result (append result (list (hash-map :path cur-path :message msg :value value)))))
+            (#t nil))))
+        (keys spec))
+      result))
+
+  (define (validate/errors sch data)
+    "Return a list of error maps ({:path :message :value}). Empty list if valid."
+    (collect-errors (get sch :spec) data '()))
+
+  (define (validate/valid? sch data)
+    "Return #t if data matches the schema, #f otherwise."
+    (null? (validate/errors sch data)))
+
+  ;; ({:path (:a :b) :message "..."} ...) → "a.b: ...; ..."
+  (define (format-error e)
+    (string-append
+      (string/join (map (fn (k) (if (keyword? k) (keyword->string k) (str k)))
+                        (get e :path))
+                   ".")
+      ": " (get e :message)))
+
+  (define (validate/assert! sch data)
+    "Return data if valid; raise an error listing every failure if not."
+    (let ((errs (validate/errors sch data)))
+      (if (null? errs)
+        data
+        (error (string-append
+                 "validate/assert!: validation failed — "
+                 (string/join (map format-error errs) "; ")))))))

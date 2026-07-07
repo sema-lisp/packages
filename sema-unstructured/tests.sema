@@ -1,0 +1,127 @@
+;; Tests for sema-unstructured — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Everything up to the live section runs offline. Live tests hit the
+;; Unstructured API and only run when UNSTRUCTURED_API_KEY is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Run a thunk expected to error; return the error message string.
+(define (error-message thunk)
+  (try
+    (begin (thunk) "<no error raised>")
+    (catch e (if (map? e) (get e :message) (str e)))))
+
+(define offline-client (unstructured/client {:api-key "test-key"}))
+
+;; ---------------------------------------------------------------------------
+;; unstructured/client
+;; ---------------------------------------------------------------------------
+
+(define (client-with-explicit-key)
+  (let ((c (unstructured/client {:api-key "k123"})))
+    (test/assert-equal "k123" (:api-key c))
+    (test/assert-equal "https://api.unstructuredapp.io" (:base-url c))
+    (test/assert-equal 120000 (:timeout c))))
+
+(define (client-custom-options)
+  (let ((c (unstructured/client {:api-key "k"
+                                 :base-url "https://my-tenant.unstructuredapp.io/"
+                                 :timeout 5000})))
+    ;; trailing slash on :base-url is stripped
+    (test/assert-equal "https://my-tenant.unstructuredapp.io" (:base-url c))
+    (test/assert-equal 5000 (:timeout c))))
+
+(define (client-without-key-errors)
+  ;; Only assertable when the env var is not set in this environment.
+  (if (nil? (env "UNSTRUCTURED_API_KEY"))
+    (test/assert-contains (error-message (fn () (unstructured/client)))
+                          "UNSTRUCTURED_API_KEY")
+    (begin
+      (println "  (skipping no-key assertion — UNSTRUCTURED_API_KEY is set)")
+      (test/assert-true #t))))
+
+;; ---------------------------------------------------------------------------
+;; unstructured/partition source validation (fails before any network I/O)
+;; ---------------------------------------------------------------------------
+
+(define (partition-rejects-number-source)
+  (test/assert-contains
+    (error-message (fn () (unstructured/partition offline-client 42)))
+    "file path string"))
+
+(define (partition-rejects-map-without-filename)
+  (test/assert-throws
+    (fn () (unstructured/partition offline-client {:bytes (string/to-utf8 "x")}))))
+
+;; ---------------------------------------------------------------------------
+;; unstructured/text-of (pure response shaping)
+;; ---------------------------------------------------------------------------
+
+(define (text-of-joins-elements)
+  (test/assert-equal
+    "Title\nBody text"
+    (unstructured/text-of (list {:type "Title" :text "Title"}
+                                {:type "NarrativeText" :text "Body text"}))))
+
+(define (text-of-skips-textless-elements)
+  (test/assert-equal
+    "A\nB"
+    (unstructured/text-of (list {:type "Title" :text "A"}
+                                {:type "Image"}
+                                {:type "NarrativeText" :text "B"}))))
+
+(define (text-of-empty-and-nil)
+  (test/assert-equal "" (unstructured/text-of (list)))
+  (test/assert-equal "" (unstructured/text-of nil)))
+
+;; ---------------------------------------------------------------------------
+;; request plumbing (unreachable host → network error raised, no hang)
+;; ---------------------------------------------------------------------------
+
+(define (partition-raises-on-unreachable-host)
+  (let ((c (unstructured/client {:api-key "k"
+                                 :base-url "http://127.0.0.1:9"
+                                 :timeout 1500})))
+    (test/assert-throws
+      (fn () (unstructured/partition c {:bytes (string/to-utf8 "hello")
+                                        :filename "note.txt"})))))
+
+;; ---------------------------------------------------------------------------
+;; Live tests — only when UNSTRUCTURED_API_KEY is set
+;; ---------------------------------------------------------------------------
+
+(define (live-partition-plain-text)
+  (let* ((c (unstructured/client))
+         (elements (unstructured/partition
+                     c
+                     {:bytes (string/to-utf8 "A short paragraph. Another sentence here.")
+                      :filename "sample.txt"})))
+    (test/assert-true (list? elements))
+    (test/assert-true (> (length elements) 0))
+    (test/assert-true (string? (get (first elements) :type)))))
+
+;; ---------------------------------------------------------------------------
+;; Runner
+;; ---------------------------------------------------------------------------
+
+(define offline-tests
+  (list client-with-explicit-key
+        client-custom-options
+        client-without-key-errors
+        partition-rejects-number-source
+        partition-rejects-map-without-filename
+        text-of-joins-elements
+        text-of-skips-textless-elements
+        text-of-empty-and-nil
+        partition-raises-on-unreachable-host))
+
+(define live-tests
+  (if (nil? (env "UNSTRUCTURED_API_KEY"))
+    (begin
+      (println "skipping live tests (UNSTRUCTURED_API_KEY not set)")
+      (list))
+    (list live-partition-plain-text)))
+
+(apply test/run! (append offline-tests live-tests))

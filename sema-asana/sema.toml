@@ -1,0 +1,8 @@
+[package]
+name = "sema-asana"
+version = "0.1.0"
+description = "Asana REST API (v1) client: tasks, projects, workspaces, comments, and pagination"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

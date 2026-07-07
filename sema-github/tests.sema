@@ -1,0 +1,203 @@
+;; Tests for sema-github — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Everything up to the live section runs offline. Live tests hit api.github.com
+;; and only run when GITHUB_TOKEN is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Run a thunk expected to error; return the error message string.
+(define (error-message thunk)
+  (try
+    (begin (thunk) "<no error raised>")
+    (catch e (if (map? e) (get e :message) (str e)))))
+
+;; ---------------------------------------------------------------------------
+;; github/query-string
+;; ---------------------------------------------------------------------------
+
+(define (query-string-basic)
+  (test/assert-equal "per_page=30&state=open"
+                     (github/query-string {:state "open" :per_page 30})))
+
+(define (query-string-percent-encodes)
+  (test/assert-equal "q=language%3Alisp%20stars%3A%3E10"
+                     (github/query-string {:q "language:lisp stars:>10"})))
+
+(define (query-string-utf8)
+  (test/assert-equal "q=%C3%A6" (github/query-string {:q "æ"})))
+
+(define (query-string-booleans)
+  (test/assert-equal "draft=true" (github/query-string {:draft #t}))
+  (test/assert-equal "draft=false" (github/query-string {:draft #f})))
+
+(define (query-string-string-keys)
+  (test/assert-equal "per_page=5" (github/query-string {"per_page" 5})))
+
+(define (query-string-empty)
+  (test/assert-equal "" (github/query-string {}))
+  (test/assert-equal "" (github/query-string nil)))
+
+;; ---------------------------------------------------------------------------
+;; github/parse-link-header
+;; ---------------------------------------------------------------------------
+
+(define (link-header-next-and-last)
+  (let ((parsed (github/parse-link-header
+                  "<https://api.github.com/repositories/1/issues?page=2>; rel=\"next\", <https://api.github.com/repositories/1/issues?page=5>; rel=\"last\"")))
+    (test/assert-equal "https://api.github.com/repositories/1/issues?page=2"
+                       (get parsed :next))
+    (test/assert-equal "https://api.github.com/repositories/1/issues?page=5"
+                       (get parsed :last))))
+
+(define (link-header-all-rels)
+  (let ((parsed (github/parse-link-header
+                  "<https://x/a?page=1>; rel=\"prev\", <https://x/a?page=3>; rel=\"next\", <https://x/a?page=1>; rel=\"first\", <https://x/a?page=9>; rel=\"last\"")))
+    (test/assert-equal "https://x/a?page=3" (get parsed :next))
+    (test/assert-equal "https://x/a?page=1" (get parsed :prev))
+    (test/assert-equal "https://x/a?page=1" (get parsed :first))
+    (test/assert-equal "https://x/a?page=9" (get parsed :last))))
+
+(define (link-header-no-next)
+  (test/assert-equal nil
+                     (get (github/parse-link-header "<https://x/a?page=1>; rel=\"last\"")
+                          :next)))
+
+(define (link-header-empty-or-missing)
+  (test/assert-equal {} (github/parse-link-header nil))
+  (test/assert-equal {} (github/parse-link-header ""))
+  (test/assert-equal {} (github/parse-link-header "garbage, more garbage")))
+
+;; ---------------------------------------------------------------------------
+;; github/client
+;; ---------------------------------------------------------------------------
+
+(define (client-with-explicit-token)
+  (let ((c (github/client {:token "tok_test"})))
+    (test/assert-equal "tok_test" (:token c))
+    (test/assert-equal "https://api.github.com" (:base-url c))
+    (test/assert-equal 30000 (:timeout c))))
+
+(define (client-custom-options)
+  (let ((c (github/client {:token "t"
+                           :base-url "https://ghe.example.com/api/v3/"
+                           :timeout 5000})))
+    ;; trailing slash on :base-url is stripped
+    (test/assert-equal "https://ghe.example.com/api/v3" (:base-url c))
+    (test/assert-equal 5000 (:timeout c))))
+
+(define (client-without-token-errors)
+  ;; Only assertable when neither env var is set in this environment.
+  (if (and (nil? (env "GITHUB_TOKEN")) (nil? (env "GH_TOKEN")))
+    (let ((msg (error-message (fn () (github/client)))))
+      (test/assert-contains msg "GITHUB_TOKEN")
+      (test/assert-contains msg "GH_TOKEN"))
+    (begin
+      (println "  (skipping no-token assertion — a token env var is set)")
+      (test/assert-true #t))))
+
+;; ---------------------------------------------------------------------------
+;; repo-string validation (fails before any network I/O)
+;; ---------------------------------------------------------------------------
+
+(define offline-client (github/client {:token "tok_test"}))
+
+(define (repo-rejects-missing-slash)
+  (test/assert-contains
+    (error-message (fn () (github/repo offline-client "just-a-name")))
+    "owner/name"))
+
+(define (repo-rejects-extra-segments)
+  (test/assert-throws (fn () (github/repo offline-client "a/b/c"))))
+
+(define (repo-rejects-empty-owner)
+  (test/assert-throws (fn () (github/issues offline-client "/name"))))
+
+(define (repo-rejects-empty-name)
+  (test/assert-throws (fn () (github/pulls offline-client "owner/"))))
+
+(define (repo-rejects-non-string)
+  (test/assert-throws (fn () (github/repo offline-client 42))))
+
+(define (create-issue-requires-title)
+  (test/assert-contains
+    (error-message (fn () (github/create-issue offline-client "o/r" {:body "no title"})))
+    ":title"))
+
+;; ---------------------------------------------------------------------------
+;; request plumbing (unreachable host → network error raised, no hang)
+;; ---------------------------------------------------------------------------
+
+(define (request-raises-on-unreachable-host)
+  (let ((c (github/client {:token "t" :base-url "http://127.0.0.1:9" :timeout 1500})))
+    (test/assert-throws (fn () (github/user c)))))
+
+;; ---------------------------------------------------------------------------
+;; Live tests — only when GITHUB_TOKEN is set
+;; ---------------------------------------------------------------------------
+
+(define (live-authenticated-user)
+  (let ((c (github/client)))
+    (test/assert-true (string? (:login (github/user c))))))
+
+(define (live-public-repo-and-issues)
+  (let* ((c (github/client))
+         (repo (github/repo c "octocat/Hello-World"))
+         (issues (github/issues c "octocat/Hello-World"
+                                {:state "open" :per_page 3 :max-pages 1})))
+    (test/assert-equal "Hello-World" (:name repo))
+    (test/assert-true (list? issues))))
+
+(define (live-paginate-two-pages)
+  (let* ((c (github/client))
+         (items (github/paginate c "/repos/octocat/Hello-World/issues"
+                                 {:query {:per_page 2 :state "all"}
+                                  :max-pages 2})))
+    ;; two pages of two → more than one page's worth of items
+    (test/assert-true (> (length items) 2))))
+
+(define (live-404-error-shape)
+  (let ((msg (error-message
+               (fn () (github/repo (github/client)
+                                   "octocat/definitely-not-a-repo-xyz-123")))))
+    (test/assert-contains msg "404")
+    (test/assert-contains msg "GET")))
+
+;; ---------------------------------------------------------------------------
+;; Runner
+;; ---------------------------------------------------------------------------
+
+(define offline-tests
+  (list query-string-basic
+        query-string-percent-encodes
+        query-string-utf8
+        query-string-booleans
+        query-string-string-keys
+        query-string-empty
+        link-header-next-and-last
+        link-header-all-rels
+        link-header-no-next
+        link-header-empty-or-missing
+        client-with-explicit-token
+        client-custom-options
+        client-without-token-errors
+        repo-rejects-missing-slash
+        repo-rejects-extra-segments
+        repo-rejects-empty-owner
+        repo-rejects-empty-name
+        repo-rejects-non-string
+        create-issue-requires-title
+        request-raises-on-unreachable-host))
+
+(define live-tests
+  (if (nil? (env "GITHUB_TOKEN"))
+    (begin
+      (println "skipping live tests (GITHUB_TOKEN not set)")
+      (list))
+    (list live-authenticated-user
+          live-public-repo-and-issues
+          live-paginate-two-pages
+          live-404-error-shape)))
+
+(apply test/run! (append offline-tests live-tests))

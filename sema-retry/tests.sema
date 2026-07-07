@@ -1,0 +1,245 @@
+;; Tests for sema-retry — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; All tests are deterministic and offline: :sleep-fn records requested delays
+;; (no real sleeping) and :clock-fn is a manually advanced counter.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; ---- test doubles -------------------------------------------------------
+
+;; Manually advanced clock: {:now (fn () ms) :advance! (fn (ms) ...)}.
+(define (make-clock)
+  (let ((t 0))
+    {:now      (fn () t)
+     :advance! (fn (ms) (set! t (+ t ms)))}))
+
+;; Recording sleeper: {:sleep (fn (ms) ...) :slept (fn () (list ms ...))}.
+(define (make-sleeper)
+  (let ((slept (list)))
+    {:sleep (fn (ms) (set! slept (append slept (list ms))))
+     :slept (fn () slept)}))
+
+;; Thunk that fails n times with msg, then returns value.
+(define (make-flaky n msg value)
+  (let ((calls 0))
+    (fn ()
+      (set! calls (+ calls 1))
+      (if (<= calls n)
+          (error msg)
+          value))))
+
+;; Run thunk, return the caught error's :message (or :no-error).
+(define (caught-message thunk)
+  (try (begin (thunk) :no-error)
+    (catch e (get e :message))))
+
+;; ---- retry/with-retry ---------------------------------------------------
+
+(define (retry-success-first-try-no-sleeps)
+  (let ((s (make-sleeper)))
+    (test/assert-equal 42 (retry/with-retry (fn () 42) {:sleep-fn (get s :sleep)}))
+    (test/assert-equal (list) ((get s :slept)))))
+
+(define (retry-success-after-two-failures-delay-sequence)
+  (let ((s (make-sleeper)))
+    (test/assert-equal :ok
+      (retry/with-retry (make-flaky 2 "boom" :ok)
+                        {:max-attempts 5 :initial-delay 100 :multiplier 2.0
+                         :jitter 0 :sleep-fn (get s :sleep)}))
+    (test/assert-equal (list 100 200) ((get s :slept)))))
+
+(define (retry-delays-capped-at-max-delay)
+  (let ((s (make-sleeper)))
+    (test/assert-throws
+      (fn () (retry/with-retry (fn () (error "always"))
+                               {:max-attempts 5 :initial-delay 100 :multiplier 10.0
+                                :max-delay 500 :jitter 0 :sleep-fn (get s :sleep)})))
+    (test/assert-equal (list 100 500 500 500) ((get s :slept)))))
+
+(define (retry-jitter-stays-within-bounds)
+  (let ((s (make-sleeper)))
+    (retry/with-retry (make-flaky 1 "boom" :ok)
+                      {:max-attempts 3 :initial-delay 1000 :multiplier 1.0
+                       :jitter 0.2 :sleep-fn (get s :sleep)})
+    (let ((d (first ((get s :slept)))))
+      (test/assert-true (>= d 800))
+      (test/assert-true (<= d 1200)))))
+
+(define (retry-if-false-re-raises-immediately)
+  (let ((s (make-sleeper)))
+    (test/assert-equal "fatal"
+      (caught-message
+        (fn () (retry/with-retry (fn () (error "fatal"))
+                                 {:retry-if (fn (err) #f)
+                                  :sleep-fn (get s :sleep)}))))
+    (test/assert-equal (list) ((get s :slept)))))
+
+(define (retry-on-retry-callback-gets-attempt-err-delay)
+  (let ((s (make-sleeper))
+        (seen (list)))
+    (retry/with-retry (make-flaky 2 "boom" :ok)
+                      {:max-attempts 5 :initial-delay 100 :multiplier 2.0 :jitter 0
+                       :sleep-fn (get s :sleep)
+                       :on-retry (fn (attempt err delay)
+                                   (set! seen (append seen (list (list attempt (get err :message) delay)))))})
+    (test/assert-equal (list (list 1 "boom" 100) (list 2 "boom" 200)) seen)))
+
+(define (retry-give-up-message-contains-original)
+  (let* ((s (make-sleeper))
+         (msg (caught-message
+                (fn () (retry/with-retry (fn () (error "kaput"))
+                                         {:max-attempts 3 :jitter 0
+                                          :sleep-fn (get s :sleep)})))))
+    (test/assert-contains msg "retry: giving up after 3 attempts")
+    (test/assert-contains msg "kaput")
+    (test/assert-equal 2 (length ((get s :slept))))))
+
+;; ---- retry/backoff-delays -----------------------------------------------
+
+(define (backoff-delays-is-pure-and-capped)
+  (let ((opts {:max-attempts 5 :initial-delay 100 :multiplier 2.0 :max-delay 500}))
+    (test/assert-equal (list 100 200 400 500) (retry/backoff-delays opts))
+    ;; pure: same input, same output
+    (test/assert-equal (retry/backoff-delays opts) (retry/backoff-delays opts))))
+
+(define (backoff-delays-defaults)
+  (test/assert-equal (list 200 400) (retry/backoff-delays {})))
+
+;; ---- circuit breaker -----------------------------------------------------
+
+(define (breaker-trips-open-at-threshold)
+  (let* ((c (make-clock))
+         (b (retry/circuit-breaker {:failure-threshold 2 :reset-timeout 1000
+                                    :clock-fn (get c :now)})))
+    (test/assert-equal :closed (retry/breaker-state b))
+    (caught-message (fn () (retry/with-breaker b (fn () (error "down")))))
+    (test/assert-equal :closed (retry/breaker-state b))
+    (caught-message (fn () (retry/with-breaker b (fn () (error "down")))))
+    (test/assert-equal :open (retry/breaker-state b))))
+
+(define (breaker-open-raises-without-calling-thunk)
+  (let* ((c (make-clock))
+         (b (retry/circuit-breaker {:failure-threshold 1 :reset-timeout 1000
+                                    :clock-fn (get c :now)}))
+         (calls 0))
+    (caught-message (fn () (retry/with-breaker b (fn () (error "down")))))
+    (test/assert-equal "retry: circuit open"
+      (caught-message
+        (fn () (retry/with-breaker b (fn () (set! calls (+ calls 1)) :ok)))))
+    (test/assert-equal 0 calls)))
+
+(define (breaker-half-open-probe-success-closes)
+  (let* ((c (make-clock))
+         (b (retry/circuit-breaker {:failure-threshold 1 :reset-timeout 1000
+                                    :clock-fn (get c :now)})))
+    (caught-message (fn () (retry/with-breaker b (fn () (error "down")))))
+    (test/assert-equal :open (retry/breaker-state b))
+    ((get c :advance!) 1000)
+    (test/assert-equal :half-open (retry/breaker-state b))
+    (test/assert-equal :ok (retry/with-breaker b (fn () :ok)))
+    (test/assert-equal :closed (retry/breaker-state b))
+    ;; failure counter was reset — one new failure doesn't instantly re-trip
+    ;; (threshold is 1 here, so it does; verify the lifecycle restarts cleanly)
+    (caught-message (fn () (retry/with-breaker b (fn () (error "down")))))
+    (test/assert-equal :open (retry/breaker-state b))))
+
+(define (breaker-half-open-probe-failure-reopens)
+  (let* ((c (make-clock))
+         (b (retry/circuit-breaker {:failure-threshold 1 :reset-timeout 1000
+                                    :clock-fn (get c :now)})))
+    (caught-message (fn () (retry/with-breaker b (fn () (error "down")))))
+    ((get c :advance!) 1000)
+    (test/assert-equal :half-open (retry/breaker-state b))
+    (test/assert-equal "still down"
+      (caught-message (fn () (retry/with-breaker b (fn () (error "still down"))))))
+    (test/assert-equal :open (retry/breaker-state b))
+    ;; open again: raises immediately until the reset timeout elapses again
+    (test/assert-equal "retry: circuit open"
+      (caught-message (fn () (retry/with-breaker b (fn () :ok)))))
+    ((get c :advance!) 1000)
+    (test/assert-equal :ok (retry/with-breaker b (fn () :ok)))
+    (test/assert-equal :closed (retry/breaker-state b))))
+
+(define (breaker-half-open-limits-probes)
+  (let* ((c (make-clock))
+         (b (retry/circuit-breaker {:failure-threshold 1 :reset-timeout 1000
+                                    :half-open-max 1 :clock-fn (get c :now)})))
+    (caught-message (fn () (retry/with-breaker b (fn () (error "down")))))
+    ((get c :advance!) 1000)
+    ;; first acquire transitions to half-open and takes the single probe slot;
+    ;; a second concurrent-style acquire is rejected
+    (test/assert-true (b :acquire!))
+    (test/assert-false (b :acquire!))))
+
+;; ---- rate limiter ---------------------------------------------------------
+
+(define (limiter-burst-then-blocked)
+  (let* ((c (make-clock))
+         (l (retry/rate-limiter {:rate 3 :per 1000 :clock-fn (get c :now)})))
+    (test/assert-true (retry/try-acquire! l))
+    (test/assert-true (retry/try-acquire! l))
+    (test/assert-true (retry/try-acquire! l))
+    (test/assert-false (retry/try-acquire! l))))
+
+(define (limiter-refills-after-clock-advance)
+  (let* ((c (make-clock))
+         (l (retry/rate-limiter {:rate 3 :per 1000 :clock-fn (get c :now)})))
+    ;; drain the bucket
+    (retry/try-acquire! l) (retry/try-acquire! l) (retry/try-acquire! l)
+    (test/assert-false (retry/try-acquire! l))
+    ;; 400 ms → 1.2 tokens: exactly one acquire succeeds
+    ((get c :advance!) 400)
+    (test/assert-true (retry/try-acquire! l))
+    (test/assert-false (retry/try-acquire! l))
+    ;; a full period refills to capacity (capped at :rate)
+    ((get c :advance!) 5000)
+    (retry/try-acquire! l) (retry/try-acquire! l) (retry/try-acquire! l)
+    (test/assert-false (retry/try-acquire! l))))
+
+(define (with-limit-sleeps-until-token-available)
+  (let* ((c (make-clock))
+         (s (make-sleeper))
+         ;; sleep-fn advances the fake clock so the bucket actually refills
+         (l (retry/rate-limiter {:rate 1 :per 1000
+                                 :clock-fn (get c :now)
+                                 :sleep-fn (fn (ms)
+                                             ((get s :sleep) ms)
+                                             ((get c :advance!) ms))})))
+    ;; bucket starts full: first call runs without sleeping
+    (test/assert-equal :a (retry/with-limit l (fn () :a)))
+    (test/assert-equal (list) ((get s :slept)))
+    ;; bucket empty: second call sleeps a full period, then runs
+    (test/assert-equal :b (retry/with-limit l (fn () :b)))
+    (test/assert-equal (list 1000) ((get s :slept)))))
+
+;; ---- with-timeout ----------------------------------------------------------
+
+(define (with-timeout-returns-value-when-fast)
+  (test/assert-equal 42 (retry/with-timeout 500 (fn () 42))))
+
+(define (with-timeout-raises-when-slow)
+  (test/assert-throws
+    (fn () (retry/with-timeout 5 (fn () (async/sleep 100) :late)))))
+
+(test/run!
+  retry-success-first-try-no-sleeps
+  retry-success-after-two-failures-delay-sequence
+  retry-delays-capped-at-max-delay
+  retry-jitter-stays-within-bounds
+  retry-if-false-re-raises-immediately
+  retry-on-retry-callback-gets-attempt-err-delay
+  retry-give-up-message-contains-original
+  backoff-delays-is-pure-and-capped
+  backoff-delays-defaults
+  breaker-trips-open-at-threshold
+  breaker-open-raises-without-calling-thunk
+  breaker-half-open-probe-success-closes
+  breaker-half-open-probe-failure-reopens
+  breaker-half-open-limits-probes
+  limiter-burst-then-blocked
+  limiter-refills-after-clock-advance
+  with-limit-sleeps-until-token-available
+  with-timeout-returns-value-when-fast
+  with-timeout-raises-when-slow)

@@ -1,0 +1,513 @@
+;; Tests for sema-medley — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; ---------------------------------------------------------------------------
+;; m/map-invert
+;; ---------------------------------------------------------------------------
+
+(define (map-invert-basic)
+  (test/assert-equal {1 :a 2 :b} (m/map-invert {:a 1 :b 2})))
+
+(define (map-invert-empty)
+  (test/assert-equal {} (m/map-invert {})))
+
+(define (map-invert-duplicate-values-last-key-wins)
+  ;; Map keys iterate sorted, so of {:a 1 :b 1} the entry (:b 1) is seen last.
+  (test/assert-equal {1 :b} (m/map-invert {:a 1 :b 1})))
+
+(define (map-invert-roundtrips)
+  (test/assert-equal {:a 1 :b 2} (m/map-invert (m/map-invert {:a 1 :b 2}))))
+
+(define (map-invert-string-values)
+  (test/assert-equal {"x" :a} (m/map-invert {:a "x"})))
+
+(define (map-invert-rejects-non-map)
+  (test/assert-throws (fn () (m/map-invert (list 1 2)))))
+
+;; ---------------------------------------------------------------------------
+;; m/filter-keys
+;; ---------------------------------------------------------------------------
+
+(define (filter-keys-basic)
+  (test/assert-equal {:aa 2}
+                     (m/filter-keys
+                       (fn (k) (= 2 (string-length (keyword/to-string k))))
+                       {:a 1 :aa 2 :bbb 3})))
+
+(define (filter-keys-empty-map)
+  (test/assert-equal {} (m/filter-keys (fn (k) #t) {})))
+
+(define (filter-keys-none-match)
+  (test/assert-equal {} (m/filter-keys (fn (k) #f) {:a 1})))
+
+(define (filter-keys-rejects-non-fn)
+  (test/assert-throws (fn () (m/filter-keys 42 {:a 1}))))
+
+;; ---------------------------------------------------------------------------
+;; m/filter-vals
+;; ---------------------------------------------------------------------------
+
+(define (filter-vals-basic)
+  (test/assert-equal {:b 2 :d 4} (m/filter-vals even? {:a 1 :b 2 :c 3 :d 4})))
+
+(define (filter-vals-empty-map)
+  (test/assert-equal {} (m/filter-vals even? {})))
+
+(define (filter-vals-all-match)
+  (test/assert-equal {:a 2 :b 4} (m/filter-vals even? {:a 2 :b 4})))
+
+(define (filter-vals-rejects-non-map)
+  (test/assert-throws (fn () (m/filter-vals even? (list 1 2)))))
+
+;; ---------------------------------------------------------------------------
+;; m/remove-vals
+;; ---------------------------------------------------------------------------
+
+(define (remove-vals-basic)
+  (test/assert-equal {:a 1 :c 3} (m/remove-vals even? {:a 1 :b 2 :c 3})))
+
+(define (remove-vals-strips-nils)
+  (test/assert-equal {:a 1} (m/remove-vals nil? {:a 1 :b nil})))
+
+(define (remove-vals-empty-map)
+  (test/assert-equal {} (m/remove-vals nil? {})))
+
+(define (remove-vals-is-filter-vals-complement)
+  (let ((m {:a 1 :b 2 :c 3}))
+    (test/assert-equal m (merge (m/filter-vals even? m) (m/remove-vals even? m)))))
+
+;; ---------------------------------------------------------------------------
+;; m/assoc-some
+;; ---------------------------------------------------------------------------
+
+(define (assoc-some-keeps-non-nil)
+  (test/assert-equal {:a 1} (m/assoc-some {} :a 1)))
+
+(define (assoc-some-skips-nil)
+  (test/assert-equal {} (m/assoc-some {} :a nil)))
+
+(define (assoc-some-multiple-pairs)
+  (test/assert-equal {:a 1 :c 3} (m/assoc-some {} :a 1 :b nil :c 3)))
+
+(define (assoc-some-preserves-existing-value-on-nil)
+  ;; A nil value skips the assoc entirely — it never erases an existing entry.
+  (test/assert-equal {:a 1} (m/assoc-some {:a 1} :a nil)))
+
+(define (assoc-some-false-is-not-nil)
+  (test/assert-equal {:a #f} (m/assoc-some {} :a #f)))
+
+(define (assoc-some-overwrites-with-non-nil)
+  (test/assert-equal {:a 2} (m/assoc-some {:a 1} :a 2)))
+
+(define (assoc-some-rejects-odd-arity)
+  (test/assert-throws (fn () (m/assoc-some {} :a 1 :b))))
+
+(define (assoc-some-rejects-non-map)
+  (test/assert-throws (fn () (m/assoc-some (list) :a 1))))
+
+;; ---------------------------------------------------------------------------
+;; m/update-existing
+;; ---------------------------------------------------------------------------
+
+(define (update-existing-present-key)
+  (test/assert-equal {:a 11} (m/update-existing {:a 1} :a #(+ % 10))))
+
+(define (update-existing-missing-key-unchanged)
+  (test/assert-equal {:a 1} (m/update-existing {:a 1} :z #(+ % 10))))
+
+(define (update-existing-nil-value-counts-as-present)
+  (test/assert-equal {:a "was-nil"}
+                     (m/update-existing {:a nil} :a (fn (v) (if (nil? v) "was-nil" v)))))
+
+(define (update-existing-empty-map)
+  (test/assert-equal {} (m/update-existing {} :a #(+ % 1))))
+
+(define (update-existing-rejects-non-fn)
+  (test/assert-throws (fn () (m/update-existing {:a 1} :a 42))))
+
+;; ---------------------------------------------------------------------------
+;; m/dissoc-in
+;; ---------------------------------------------------------------------------
+
+(define (dissoc-in-nested)
+  (test/assert-equal {:a {:d 2}} (m/dissoc-in {:a {:c 1 :d 2}} [:a :c])))
+
+(define (dissoc-in-single-key-path)
+  (test/assert-equal {:b 2} (m/dissoc-in {:a 1 :b 2} [:a])))
+
+(define (dissoc-in-accepts-list-path)
+  (test/assert-equal {:b 2} (m/dissoc-in {:a 1 :b 2} (list :a))))
+
+(define (dissoc-in-keeps-emptied-intermediate-maps)
+  (test/assert-equal {:a {:b {}}} (m/dissoc-in {:a {:b {:c 1}}} [:a :b :c])))
+
+(define (dissoc-in-missing-path-unchanged)
+  (test/assert-equal {:a {:b 1}} (m/dissoc-in {:a {:b 1}} [:x :y])))
+
+(define (dissoc-in-non-map-intermediate-unchanged)
+  (test/assert-equal {:a 1} (m/dissoc-in {:a 1} [:a :b])))
+
+(define (dissoc-in-missing-leaf-unchanged)
+  (test/assert-equal {:a {:b 1}} (m/dissoc-in {:a {:b 1}} [:a :z])))
+
+(define (dissoc-in-rejects-empty-path)
+  (test/assert-throws (fn () (m/dissoc-in {:a 1} []))))
+
+(define (dissoc-in-rejects-non-map)
+  (test/assert-throws (fn () (m/dissoc-in (list) [:a]))))
+
+;; ---------------------------------------------------------------------------
+;; m/find-index
+;; ---------------------------------------------------------------------------
+
+(define (find-index-basic)
+  (test/assert-equal 2 (m/find-index even? (list 1 3 4 6))))
+
+(define (find-index-first-element)
+  (test/assert-equal 0 (m/find-index even? (list 2 3))))
+
+(define (find-index-no-match)
+  (test/assert-equal nil (m/find-index even? (list 1 3 5))))
+
+(define (find-index-empty)
+  (test/assert-equal nil (m/find-index even? (list))))
+
+(define (find-index-nil-is-empty)
+  (test/assert-equal nil (m/find-index even? nil)))
+
+(define (find-index-keyword-pred)
+  (test/assert-equal 1 (m/find-index :admin (list {:admin #f} {:admin #t}))))
+
+(define (find-index-rejects-non-list)
+  (test/assert-throws (fn () (m/find-index even? 42))))
+
+;; ---------------------------------------------------------------------------
+;; m/distinct-by
+;; ---------------------------------------------------------------------------
+
+(define (distinct-by-keeps-first-occurrence)
+  (test/assert-equal (list "A" "b") (m/distinct-by string/lower (list "A" "a" "b" "B"))))
+
+(define (distinct-by-preserves-order)
+  ;; Keys are odd?: 1 → #t, 2 → #f, 3 → #t (dropped — #t already seen).
+  (test/assert-equal (list 1 2) (m/distinct-by odd? (list 1 2 3))))
+
+(define (distinct-by-maps-by-key)
+  (test/assert-equal (list {:id 1 :v "x"} {:id 2 :v "y"})
+                     (m/distinct-by :id (list {:id 1 :v "x"} {:id 2 :v "y"} {:id 1 :v "z"}))))
+
+(define (distinct-by-nil-keys-are-one-group)
+  (test/assert-equal (list {:id nil :v 1} {:id 2 :v 3})
+                     (m/distinct-by :id (list {:id nil :v 1} {:id nil :v 2} {:id 2 :v 3}))))
+
+(define (distinct-by-empty)
+  (test/assert-equal (list) (m/distinct-by :id (list))))
+
+(define (distinct-by-nil-is-empty)
+  (test/assert-equal (list) (m/distinct-by :id nil)))
+
+(define (distinct-by-single)
+  (test/assert-equal (list 5) (m/distinct-by odd? (list 5))))
+
+;; ---------------------------------------------------------------------------
+;; m/partition-by
+;; ---------------------------------------------------------------------------
+
+(define (partition-by-runs)
+  (test/assert-equal (list (list 1 3) (list 2 4) (list 5))
+                     (m/partition-by even? (list 1 3 2 4 5))))
+
+(define (partition-by-all-one-run)
+  (test/assert-equal (list (list 2 4 6)) (m/partition-by even? (list 2 4 6))))
+
+(define (partition-by-alternating)
+  (test/assert-equal (list (list 1) (list 2) (list 3))
+                     (m/partition-by even? (list 1 2 3))))
+
+(define (partition-by-covers-every-element-in-order)
+  (let ((xs (list 1 1 2 3 3 3 4)))
+    (test/assert-equal xs (apply append (m/partition-by odd? xs)))))
+
+(define (partition-by-empty)
+  (test/assert-equal (list) (m/partition-by even? (list))))
+
+(define (partition-by-nil-is-empty)
+  (test/assert-equal (list) (m/partition-by even? nil)))
+
+(define (partition-by-single)
+  (test/assert-equal (list (list 7)) (m/partition-by even? (list 7))))
+
+(define (partition-by-rejects-non-fn)
+  (test/assert-throws (fn () (m/partition-by 42 (list 1)))))
+
+;; ---------------------------------------------------------------------------
+;; m/take-upto & m/drop-upto
+;; ---------------------------------------------------------------------------
+
+(define (take-upto-includes-sentinel)
+  (test/assert-equal (list 1 3 4) (m/take-upto even? (list 1 3 4 5 6))))
+
+(define (take-upto-sentinel-first)
+  (test/assert-equal (list 2) (m/take-upto even? (list 2 3 4))))
+
+(define (take-upto-no-match-takes-all)
+  (test/assert-equal (list 1 3 5) (m/take-upto even? (list 1 3 5))))
+
+(define (take-upto-empty)
+  (test/assert-equal (list) (m/take-upto even? (list))))
+
+(define (take-upto-nil-is-empty)
+  (test/assert-equal (list) (m/take-upto even? nil)))
+
+(define (drop-upto-drops-through-sentinel)
+  (test/assert-equal (list 5 6) (m/drop-upto even? (list 1 3 4 5 6))))
+
+(define (drop-upto-sentinel-first)
+  (test/assert-equal (list 3 4) (m/drop-upto even? (list 2 3 4))))
+
+(define (drop-upto-no-match-drops-all)
+  (test/assert-equal (list) (m/drop-upto even? (list 1 3 5))))
+
+(define (drop-upto-empty)
+  (test/assert-equal (list) (m/drop-upto even? (list))))
+
+(define (take-drop-upto-split-the-list)
+  (let ((xs (list 1 3 4 5 6)))
+    (test/assert-equal xs (append (m/take-upto even? xs) (m/drop-upto even? xs)))))
+
+;; ---------------------------------------------------------------------------
+;; m/insert-nth, m/remove-nth, m/replace-nth
+;; ---------------------------------------------------------------------------
+
+(define (insert-nth-middle)
+  (test/assert-equal (list 1 :x 2 3) (m/insert-nth 1 :x (list 1 2 3))))
+
+(define (insert-nth-front)
+  (test/assert-equal (list :x 1 2) (m/insert-nth 0 :x (list 1 2))))
+
+(define (insert-nth-end)
+  (test/assert-equal (list 1 2 :x) (m/insert-nth 2 :x (list 1 2))))
+
+(define (insert-nth-into-empty)
+  (test/assert-equal (list :x) (m/insert-nth 0 :x (list))))
+
+(define (insert-nth-into-nil)
+  (test/assert-equal (list :x) (m/insert-nth 0 :x nil)))
+
+(define (insert-nth-rejects-past-end)
+  (test/assert-throws (fn () (m/insert-nth 3 :x (list 1 2)))))
+
+(define (insert-nth-rejects-negative)
+  (test/assert-throws (fn () (m/insert-nth -1 :x (list 1 2)))))
+
+(define (remove-nth-middle)
+  (test/assert-equal (list 1 3) (m/remove-nth 1 (list 1 2 3))))
+
+(define (remove-nth-first)
+  (test/assert-equal (list 2 3) (m/remove-nth 0 (list 1 2 3))))
+
+(define (remove-nth-last)
+  (test/assert-equal (list 1 2) (m/remove-nth 2 (list 1 2 3))))
+
+(define (remove-nth-singleton)
+  (test/assert-equal (list) (m/remove-nth 0 (list 1))))
+
+(define (remove-nth-rejects-out-of-range)
+  (test/assert-throws (fn () (m/remove-nth 3 (list 1 2 3)))))
+
+(define (remove-nth-rejects-empty)
+  (test/assert-throws (fn () (m/remove-nth 0 (list)))))
+
+(define (replace-nth-middle)
+  (test/assert-equal (list 1 :x 3) (m/replace-nth 1 :x (list 1 2 3))))
+
+(define (replace-nth-first)
+  (test/assert-equal (list :x 2) (m/replace-nth 0 :x (list 1 2))))
+
+(define (replace-nth-last)
+  (test/assert-equal (list 1 :x) (m/replace-nth 1 :x (list 1 2))))
+
+(define (replace-nth-preserves-length)
+  (test/assert-equal 3 (length (m/replace-nth 1 :x (list 1 2 3)))))
+
+(define (replace-nth-rejects-out-of-range)
+  (test/assert-throws (fn () (m/replace-nth 2 :x (list 1 2)))))
+
+(define (replace-nth-rejects-non-integer-index)
+  (test/assert-throws (fn () (m/replace-nth "1" :x (list 1 2)))))
+
+;; ---------------------------------------------------------------------------
+;; m/interleave-all
+;; ---------------------------------------------------------------------------
+
+(define (interleave-all-equal-lengths)
+  (test/assert-equal (list 1 "a" 2 "b") (m/interleave-all (list 1 2) (list "a" "b"))))
+
+(define (interleave-all-left-longer)
+  (test/assert-equal (list 1 "a" 2 3) (m/interleave-all (list 1 2 3) (list "a"))))
+
+(define (interleave-all-right-longer)
+  (test/assert-equal (list 1 "a" "b" "c") (m/interleave-all (list 1) (list "a" "b" "c"))))
+
+(define (interleave-all-left-empty)
+  (test/assert-equal (list "a" "b") (m/interleave-all (list) (list "a" "b"))))
+
+(define (interleave-all-both-empty)
+  (test/assert-equal (list) (m/interleave-all (list) (list))))
+
+(define (interleave-all-nil-is-empty)
+  (test/assert-equal (list 1 2) (m/interleave-all nil (list 1 2))))
+
+(define (interleave-all-drops-nothing)
+  (test/assert-equal 5 (length (m/interleave-all (list 1 2 3 4) (list "a")))))
+
+;; ---------------------------------------------------------------------------
+;; m/min-by & m/max-by
+;; ---------------------------------------------------------------------------
+
+(define (min-by-basic)
+  (test/assert-equal {:age 25} (m/min-by :age (list {:age 30} {:age 25} {:age 40}))))
+
+(define (max-by-basic)
+  (test/assert-equal {:age 40} (m/max-by :age (list {:age 30} {:age 25} {:age 40}))))
+
+(define (min-by-string-keys)
+  (test/assert-equal "a" (m/min-by string/lower (list "b" "a" "C"))))
+
+(define (max-by-key-fn)
+  (test/assert-equal "ccc" (m/max-by string-length (list "a" "bb" "ccc"))))
+
+(define (min-by-first-wins-ties)
+  (test/assert-equal {:age 30 :name "first"}
+                     (m/min-by :age (list {:age 30 :name "first"} {:age 30 :name "second"}))))
+
+(define (max-by-first-wins-ties)
+  (test/assert-equal {:age 30 :name "first"}
+                     (m/max-by :age (list {:age 30 :name "first"} {:age 30 :name "second"}))))
+
+(define (min-by-empty-is-nil)
+  (test/assert-equal nil (m/min-by :age (list))))
+
+(define (max-by-nil-is-nil)
+  (test/assert-equal nil (m/max-by :age nil)))
+
+(define (min-by-single)
+  (test/assert-equal 7 (m/min-by abs (list 7))))
+
+(define (min-by-rejects-non-fn)
+  (test/assert-throws (fn () (m/min-by 42 (list 1 2)))))
+
+;; ---------------------------------------------------------------------------
+
+(test/run!
+  map-invert-basic
+  map-invert-empty
+  map-invert-duplicate-values-last-key-wins
+  map-invert-roundtrips
+  map-invert-string-values
+  map-invert-rejects-non-map
+  filter-keys-basic
+  filter-keys-empty-map
+  filter-keys-none-match
+  filter-keys-rejects-non-fn
+  filter-vals-basic
+  filter-vals-empty-map
+  filter-vals-all-match
+  filter-vals-rejects-non-map
+  remove-vals-basic
+  remove-vals-strips-nils
+  remove-vals-empty-map
+  remove-vals-is-filter-vals-complement
+  assoc-some-keeps-non-nil
+  assoc-some-skips-nil
+  assoc-some-multiple-pairs
+  assoc-some-preserves-existing-value-on-nil
+  assoc-some-false-is-not-nil
+  assoc-some-overwrites-with-non-nil
+  assoc-some-rejects-odd-arity
+  assoc-some-rejects-non-map
+  update-existing-present-key
+  update-existing-missing-key-unchanged
+  update-existing-nil-value-counts-as-present
+  update-existing-empty-map
+  update-existing-rejects-non-fn
+  dissoc-in-nested
+  dissoc-in-single-key-path
+  dissoc-in-accepts-list-path
+  dissoc-in-keeps-emptied-intermediate-maps
+  dissoc-in-missing-path-unchanged
+  dissoc-in-non-map-intermediate-unchanged
+  dissoc-in-missing-leaf-unchanged
+  dissoc-in-rejects-empty-path
+  dissoc-in-rejects-non-map
+  find-index-basic
+  find-index-first-element
+  find-index-no-match
+  find-index-empty
+  find-index-nil-is-empty
+  find-index-keyword-pred
+  find-index-rejects-non-list
+  distinct-by-keeps-first-occurrence
+  distinct-by-preserves-order
+  distinct-by-maps-by-key
+  distinct-by-nil-keys-are-one-group
+  distinct-by-empty
+  distinct-by-nil-is-empty
+  distinct-by-single
+  partition-by-runs
+  partition-by-all-one-run
+  partition-by-alternating
+  partition-by-covers-every-element-in-order
+  partition-by-empty
+  partition-by-nil-is-empty
+  partition-by-single
+  partition-by-rejects-non-fn
+  take-upto-includes-sentinel
+  take-upto-sentinel-first
+  take-upto-no-match-takes-all
+  take-upto-empty
+  take-upto-nil-is-empty
+  drop-upto-drops-through-sentinel
+  drop-upto-sentinel-first
+  drop-upto-no-match-drops-all
+  drop-upto-empty
+  take-drop-upto-split-the-list
+  insert-nth-middle
+  insert-nth-front
+  insert-nth-end
+  insert-nth-into-empty
+  insert-nth-into-nil
+  insert-nth-rejects-past-end
+  insert-nth-rejects-negative
+  remove-nth-middle
+  remove-nth-first
+  remove-nth-last
+  remove-nth-singleton
+  remove-nth-rejects-out-of-range
+  remove-nth-rejects-empty
+  replace-nth-middle
+  replace-nth-first
+  replace-nth-last
+  replace-nth-preserves-length
+  replace-nth-rejects-out-of-range
+  replace-nth-rejects-non-integer-index
+  interleave-all-equal-lengths
+  interleave-all-left-longer
+  interleave-all-right-longer
+  interleave-all-left-empty
+  interleave-all-both-empty
+  interleave-all-nil-is-empty
+  interleave-all-drops-nothing
+  min-by-basic
+  max-by-basic
+  min-by-string-keys
+  max-by-key-fn
+  min-by-first-wins-ties
+  max-by-first-wins-ties
+  min-by-empty-is-nil
+  max-by-nil-is-nil
+  min-by-single
+  min-by-rejects-non-fn)

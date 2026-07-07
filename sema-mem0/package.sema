@@ -1,0 +1,242 @@
+;; sema-mem0 — Mem0 memory-layer API client with typed errors
+;;
+;; A client is a plain map built by (mem0/client ...) and passed as the first
+;; argument to every call. Messages go in, memories come out: responses are
+;; JSON-decoded into keyword-keyed maps (or lists of them). Non-2xx statuses
+;; raise an error carrying method, path, status, and the API's own message.
+;; (mem0/request ...) is the raw escape hatch for endpoints the wrappers don't
+;; cover. Every memory belongs to an identity — a :user-id, :agent-id, or
+;; :run-id — supplied through the trailing options map.
+
+(module sema-mem0
+  (export mem0/client
+          mem0/request
+          mem0/add!
+          mem0/search
+          mem0/get-all
+          mem0/delete!)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: percent-encoding (RFC 3986 unreserved set, UTF-8 for the rest)
+  ;; -------------------------------------------------------------------------
+
+  (define hex-digits "0123456789ABCDEF")
+
+  ;; Byte (0-255) → two uppercase hex digits.
+  (define (hex2 n)
+    (string-append
+      (substring hex-digits (floor (/ n 16)) (+ (floor (/ n 16)) 1))
+      (substring hex-digits (mod n 16) (+ (mod n 16) 1))))
+
+  ;; Unicode codepoint → list of UTF-8 byte values.
+  (define (utf8-bytes cp)
+    (cond
+      ((< cp 128) (list cp))
+      ((< cp 2048)
+       (list (+ 192 (floor (/ cp 64)))
+             (+ 128 (mod cp 64))))
+      ((< cp 65536)
+       (list (+ 224 (floor (/ cp 4096)))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))
+      (#t
+       (list (+ 240 (floor (/ cp 262144)))
+             (+ 128 (mod (floor (/ cp 4096)) 64))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))))
+
+  ;; RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~"
+  (define (unreserved? cp)
+    (or (and (>= cp 48) (<= cp 57))
+        (and (>= cp 65) (<= cp 90))
+        (and (>= cp 97) (<= cp 122))
+        (= cp 45) (= cp 46) (= cp 95) (= cp 126)))
+
+  (define (percent-encode s)
+    (string/join
+      (map (fn (cp)
+             (if (unreserved? cp)
+               (string/from-codepoints (list cp))
+               (string/join
+                 (map (fn (b) (string-append "%" (hex2 b))) (utf8-bytes cp))
+                 "")))
+           (string/codepoints s))
+      ""))
+
+  (define (key->string k)
+    (cond
+      ((keyword? k) (keyword/to-string k))
+      ((string? k) k)
+      (#t (str k))))
+
+  (define (val->string v)
+    (cond
+      ((string? v) v)
+      ((equal? v #t) "true")
+      ((equal? v #f) "false")
+      (#t (str v))))
+
+  ;; Build a percent-encoded query string (no leading ?) from a map, skipping
+  ;; keys whose value is nil. nil or an empty map yields "".
+  (define (query-string params)
+    (if (or (nil? params) (empty? (keys params)))
+      ""
+      (string/join
+        (map (fn (k)
+               (string-append (percent-encode (key->string k))
+                              "="
+                              (percent-encode (val->string (get params k)))))
+             (filter (fn (k) (not (nil? (get params k)))) (keys params)))
+        "&")))
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (mem0/client . opts)
+    "Build a Mem0 API client map. Options: :api-key (default: MEM0_API_KEY env var), :base-url (default \"https://api.mem0.ai\"), :timeout in ms (default 30000). Errors if no API key is found."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (api-key (or (get o :api-key) (env "MEM0_API_KEY"))))
+      (when (nil? api-key)
+        (error "mem0/client: no API key found — pass {:api-key \"...\"} or set the MEM0_API_KEY environment variable"))
+      {:api-key api-key
+       :base-url (string/chop-end (get o :base-url "https://api.mem0.ai") "/")
+       :timeout (get o :timeout 30000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: request plumbing
+  ;; -------------------------------------------------------------------------
+
+  (define (client-headers client)
+    {"Authorization" (string-append "Token " (get client :api-key))
+     "Accept" "application/json"})
+
+  ;; Path may be an API path ("/v1/memories/") or a full URL.
+  (define (build-url client path query)
+    (let* ((base (if (string/starts-with? path "http")
+                   path
+                   (string-append (get client :base-url)
+                                  (string/ensure-start path "/"))))
+           (qs (query-string query)))
+      (if (string/empty? qs)
+        base
+        (string-append base (if (string/contains? base "?") "&" "?") qs))))
+
+  ;; Best error message we can extract from a failed response body.
+  (define (api-error-message body)
+    (let ((decoded (try (json/decode body) (catch e nil))))
+      (if (map? decoded)
+        (or (get decoded :detail)
+            (get decoded :message)
+            (get decoded :error)
+            (string/take (string/trim body) 200))
+        (string/take (string/trim body) 200))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (string/empty? (string/trim body)))
+      {}
+      (json/decode body)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Escape hatch
+  ;; -------------------------------------------------------------------------
+
+  (define (mem0/request client method path body)
+    "Make a raw Mem0 API request. method is \"GET\"/\"POST\"/\"DELETE\"/...; path an API path (\"/v1/memories/\") or full URL; body a map (auto-JSON) or nil. Returns the decoded JSON body ({} when empty); raises on non-2xx with method, path, status, and the API's message."
+    (let* ((url (build-url client path nil))
+           (opts {:headers (client-headers client) :timeout (get client :timeout)})
+           (resp (if (nil? body)
+                   (http/request method url opts)
+                   (http/request method url opts body)))
+           (status (get resp :status)))
+      (if (and (>= status 200) (< status 300))
+        (decode-body (get resp :body))
+        (error (format "mem0: ~a ~a → ~a: ~a"
+                       method path status (api-error-message (get resp :body)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: identity + option shaping
+  ;; -------------------------------------------------------------------------
+
+  ;; Pull the identity keys from an options map into API-named string keys.
+  ;; :user-id → :user_id, :agent-id → :agent_id, :run-id → :run_id, :app-id → :app_id.
+  (define (identity-fields o)
+    (foldl
+      (fn (acc pair)
+        (let ((v (get o (first pair))))
+          (if (nil? v) acc (assoc acc (last pair) v))))
+      {}
+      (list (list :user-id :user_id)
+            (list :agent-id :agent_id)
+            (list :run-id :run_id)
+            (list :app-id :app_id))))
+
+  (define (has-identity? m)
+    (not (empty? (keys m))))
+
+  ;; A string, or a list of {:role :content} maps, into the messages array.
+  (define (normalize-messages messages)
+    (cond
+      ((string? messages)
+       (if (string/empty? (string/trim messages))
+         (error "mem0/add!: messages string is empty — pass some text to remember")
+         (list {:role "user" :content messages})))
+      ((list? messages)
+       (if (empty? messages)
+         (error "mem0/add!: messages list is empty — pass at least one {:role :content} map")
+         messages))
+      (#t (error "mem0/add!: messages must be a string or a list of {:role :content} maps"))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Memories
+  ;; -------------------------------------------------------------------------
+
+  (define (mem0/add! client messages . opts)
+    "Store memories extracted from messages. messages is a plain string (stored as one user message) or a list of {:role :content} maps. Options require at least one identity — :user-id, :agent-id, or :run-id — and may include :metadata (map) and :infer (bool, default true; false stores text verbatim). Returns the decoded add result."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (ids (identity-fields o)))
+      (when (not (has-identity? ids))
+        (error "mem0/add!: no identity — pass :user-id, :agent-id, or :run-id in the options map"))
+      (let* ((base (assoc ids :messages (normalize-messages messages)))
+             (with-meta (if (nil? (get o :metadata))
+                          base
+                          (assoc base :metadata (get o :metadata))))
+             (body (if (nil? (get o :infer))
+                     with-meta
+                     (assoc with-meta :infer (get o :infer)))))
+        (mem0/request client "POST" "/v1/memories/" body))))
+
+  (define (mem0/search client query . opts)
+    "Search stored memories by relevance to query. Options require an identity — :user-id, :agent-id, or :run-id — or an explicit :filters map, plus optional :top-k (result count) and :threshold (min relevance score). Returns the decoded search result."
+    (when (or (not (string? query)) (string/empty? (string/trim query)))
+      (error "mem0/search: query must be a non-empty string"))
+    (let* ((o (if (null? opts) {} (first opts)))
+           (filters (or (get o :filters) (identity-fields o))))
+      (when (or (nil? filters) (empty? (keys filters)))
+        (error "mem0/search: no filters — pass :user-id, :agent-id, :run-id, or an explicit :filters map"))
+      (let* ((base {:query query :filters filters})
+             (with-topk (if (nil? (get o :top-k))
+                          base
+                          (assoc base :top_k (get o :top-k))))
+             (body (if (nil? (get o :threshold))
+                     with-topk
+                     (assoc with-topk :threshold (get o :threshold)))))
+        (mem0/request client "POST" "/v2/memories/search/" body))))
+
+  (define (mem0/get-all client . opts)
+    "List all stored memories for an identity. Options require an identity — :user-id, :agent-id, or :run-id — and may include :page and :page-size for pagination. Returns the decoded list result."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (ids (identity-fields o)))
+      (when (not (has-identity? ids))
+        (error "mem0/get-all: no identity — pass :user-id, :agent-id, or :run-id in the options map"))
+      (let* ((params (assoc ids :page (get o :page) :page_size (get o :page-size)))
+             (path (build-url client "/v1/memories/" params)))
+        (mem0/request client "GET" path nil))))
+
+  (define (mem0/delete! client memory-id)
+    "Delete a single memory by its id. Returns the decoded confirmation."
+    (when (or (not (string? memory-id)) (string/empty? (string/trim memory-id)))
+      (error "mem0/delete!: memory-id must be a non-empty string"))
+    (mem0/request client "DELETE"
+                  (string-append "/v1/memories/" (percent-encode memory-id) "/")
+                  nil)))

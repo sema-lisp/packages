@@ -1,0 +1,8 @@
+[package]
+name = "sema-strings"
+version = "0.1.0"
+description = "Case conversion, slugs, padding, wrapping, and string distance utilities"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

@@ -1,0 +1,8 @@
+[package]
+name = "sema-medley"
+version = "0.1.0"
+description = "Utility belt: map/list transformations the stdlib doesn't cover"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+

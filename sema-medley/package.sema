@@ -1,0 +1,308 @@
+;; sema-medley — the utility belt: map and list transformations the Sema
+;; stdlib doesn't cover. Modeled on Clojure's medley, CL's alexandria, and
+;; dash.el, but deliberately small: the stdlib already ships deep-merge,
+;; map-vals/map-keys, select-keys/except, get-in/assoc-in/update-in, group-by,
+;; key-by, frequencies, unique, find, take-while/drop-while, chunk, and
+;; interleave — none of those are duplicated here.
+;;
+;; All functions are pure: they return new values and never mutate arguments.
+;; Map functions operate on sorted maps (map?); convert a hashmap first with
+;; hashmap/to-map. Map key iteration is sorted, which makes every "last wins"
+;; rule below deterministic.
+
+(module sema-medley
+  (export m/map-invert
+          m/filter-keys
+          m/filter-vals
+          m/remove-vals
+          m/assoc-some
+          m/update-existing
+          m/dissoc-in
+          m/find-index
+          m/distinct-by
+          m/partition-by
+          m/take-upto
+          m/drop-upto
+          m/insert-nth
+          m/remove-nth
+          m/replace-nth
+          m/interleave-all
+          m/min-by
+          m/max-by)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private helpers
+  ;; -------------------------------------------------------------------------
+
+  (define (check-map! who m)
+    (when (not (map? m))
+      (error (format "~a: expected a map — got ~a" who m))))
+
+  ;; Keywords are callable (they look themselves up in a map), so they count
+  ;; as key functions and predicates here.
+  (define (check-fn! who f)
+    (when (not (or (fn? f) (keyword? f)))
+      (error (format "~a: expected a function — got ~a" who f))))
+
+  ;; List arguments accept nil as the empty list — callers holding a "maybe
+  ;; list" (e.g. a missing map key) don't have to normalize first.
+  (define (as-list who xs)
+    (cond
+      ((nil? xs) (list))
+      ((list? xs) xs)
+      (#t (error (format "~a: expected a list — got ~a" who xs)))))
+
+  ;; Key paths accept both vector and list literals, like map/get-in.
+  (define (as-path who ks)
+    (let ((path (cond
+                  ((vector? ks) (vector->list ks))
+                  ((list? ks) ks)
+                  (#t (error (format "~a: expected a key path (vector or list) — got ~a" who ks))))))
+      (when (null? path)
+        (error (format "~a: key path must contain at least one key" who)))
+      path))
+
+  (define (check-index! who n low high)
+    (when (or (not (integer? n)) (< n low) (> n high))
+      (error (format "~a: index ~a out of range ~a..~a" who n low high))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Maps
+  ;; -------------------------------------------------------------------------
+
+  (define (m/map-invert m)
+    "Swap the keys and values of a map: {:a 1} → {1 :a}.
+When two keys share a value, the entry whose key sorts last wins (map key
+iteration is sorted)."
+    (check-map! "m/map-invert" m)
+    (foldl (fn (acc entry)
+             (assoc acc (first (rest entry)) (first entry)))
+           {}
+           (map/entries m)))
+
+  (define (m/filter-keys pred m)
+    "Keep only the entries of a map whose key satisfies pred."
+    (check-fn! "m/filter-keys" pred)
+    (check-map! "m/filter-keys" m)
+    (map/filter (fn (k v) (pred k)) m))
+
+  (define (m/filter-vals pred m)
+    "Keep only the entries of a map whose value satisfies pred."
+    (check-fn! "m/filter-vals" pred)
+    (check-map! "m/filter-vals" m)
+    (map/filter (fn (k v) (pred v)) m))
+
+  (define (m/remove-vals pred m)
+    "Drop the entries of a map whose value satisfies pred (inverse of
+m/filter-vals). (m/remove-vals nil? m) strips nil-valued entries."
+    (check-fn! "m/remove-vals" pred)
+    (check-map! "m/remove-vals" m)
+    (map/filter (fn (k v) (not (pred v))) m))
+
+  (define (m/assoc-some m k v . kvs)
+    "Assoc each key/value pair whose value is not nil; nil values are skipped
+so the key is left untouched (absent keys stay absent, existing values stay).
+Takes any number of trailing key/value pairs. Handy for building API payloads
+from optional inputs."
+    (check-map! "m/assoc-some" m)
+    (when (odd? (length kvs))
+      (error "m/assoc-some: expected an even number of key/value arguments"))
+    (define (go acc pairs)
+      (if (null? pairs)
+        acc
+        (let ((pk (first pairs))
+              (pv (first (rest pairs))))
+          (go (if (nil? pv) acc (assoc acc pk pv))
+              (rest (rest pairs))))))
+    (go m (cons k (cons v kvs))))
+
+  (define (m/update-existing m k f)
+    "Apply f to the value at k, but only if the map contains k; otherwise
+return the map unchanged. A key present with value nil counts as present."
+    (check-map! "m/update-existing" m)
+    (check-fn! "m/update-existing" f)
+    (if (contains? m k)
+      (assoc m k (f (get m k)))
+      m))
+
+  (define (m/dissoc-in m path)
+    "Remove the key at a nested path (vector or list of keys), the removal
+counterpart to map/assoc-in. If any key along the path is missing or leads to
+a non-map, the map is returned unchanged. Intermediate maps left empty by the
+removal are kept, not pruned. Errors on an empty path."
+    (check-map! "m/dissoc-in" m)
+    (let ((ks (as-path "m/dissoc-in" path)))
+      (define (go m ks)
+        (if (null? (rest ks))
+          (dissoc m (first ks))
+          (let ((sub (get m (first ks))))
+            (if (map? sub)
+              (assoc m (first ks) (go sub (rest ks)))
+              m))))
+      (go m ks)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Lists — searching & deduplication
+  ;; -------------------------------------------------------------------------
+
+  (define (m/find-index pred xs)
+    "Return the zero-based index of the first element satisfying pred, or nil
+if none does. The predicate counterpart to list/index-of. nil counts as the
+empty list."
+    (check-fn! "m/find-index" pred)
+    (define (go xs i)
+      (cond
+        ((null? xs) nil)
+        ((pred (first xs)) i)
+        (#t (go (rest xs) (+ i 1)))))
+    (go (as-list "m/find-index" xs) 0))
+
+  (define (m/distinct-by f xs)
+    "Remove elements whose key (f x) has already been seen, keeping the first
+occurrence of each key and preserving order. Keys may be any value, including
+nil. list/unique with a key function."
+    (check-fn! "m/distinct-by" f)
+    (let ((res (foldl (fn (st x)
+                        (let ((k (f x)))
+                          (if (contains? (get st :seen) k)
+                            st
+                            {:seen (assoc (get st :seen) k #t)
+                             :acc  (cons x (get st :acc))})))
+                      {:seen {} :acc (list)}
+                      (as-list "m/distinct-by" xs))))
+      (reverse (get res :acc))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Lists — partitioning & slicing
+  ;; -------------------------------------------------------------------------
+
+  (define (m/partition-by f xs)
+    "Split a list into runs of consecutive elements on which f returns equal
+values: (m/partition-by even? '(1 3 2 4 5)) → ((1 3) (2 4) (5)). Every element
+appears in exactly one run, in the original order. Empty (or nil) input yields
+the empty list."
+    (check-fn! "m/partition-by" f)
+    (let ((items (as-list "m/partition-by" xs)))
+      (if (null? items)
+        (list)
+        (let ((res (foldl (fn (st x)
+                            (let ((k (f x)))
+                              (if (equal? k (get st :key))
+                                {:key k
+                                 :run (cons x (get st :run))
+                                 :runs (get st :runs)}
+                                {:key k
+                                 :run (list x)
+                                 :runs (cons (reverse (get st :run)) (get st :runs))})))
+                          {:key (f (first items))
+                           :run (list (first items))
+                           :runs (list)}
+                          (rest items))))
+          (reverse (cons (reverse (get res :run)) (get res :runs)))))))
+
+  (define (m/take-upto pred xs)
+    "Take elements up to AND INCLUDING the first one satisfying pred — the
+inclusive variant of list/take-while (whose predicate marks what to keep;
+here it marks the sentinel). If no element satisfies pred, the whole list is
+returned."
+    (check-fn! "m/take-upto" pred)
+    (define (go xs acc)
+      (cond
+        ((null? xs) (reverse acc))
+        ((pred (first xs)) (reverse (cons (first xs) acc)))
+        (#t (go (rest xs) (cons (first xs) acc)))))
+    (go (as-list "m/take-upto" xs) (list)))
+
+  (define (m/drop-upto pred xs)
+    "Drop elements up to AND INCLUDING the first one satisfying pred — the
+inclusive variant of list/drop-while. If no element satisfies pred, the empty
+list is returned."
+    (check-fn! "m/drop-upto" pred)
+    (define (go xs)
+      (cond
+        ((null? xs) (list))
+        ((pred (first xs)) (rest xs))
+        (#t (go (rest xs)))))
+    (go (as-list "m/drop-upto" xs)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Lists — positional edits
+  ;; -------------------------------------------------------------------------
+
+  (define (m/insert-nth n x xs)
+    "Return a list with x inserted at index n, shifting later elements right.
+n may equal the length (append at the end); anything outside 0..length errors."
+    (let ((items (as-list "m/insert-nth" xs)))
+      (check-index! "m/insert-nth" n 0 (length items))
+      (let (([before after] (list/split-at items n)))
+        (append before (cons x after)))))
+
+  (define (m/remove-nth n xs)
+    "Return a list with the element at index n removed. Errors when n is
+outside 0..length-1."
+    (let ((items (as-list "m/remove-nth" xs)))
+      (check-index! "m/remove-nth" n 0 (- (length items) 1))
+      (let (([before after] (list/split-at items n)))
+        (append before (rest after)))))
+
+  (define (m/replace-nth n x xs)
+    "Return a list with the element at index n replaced by x. Errors when n is
+outside 0..length-1."
+    (let ((items (as-list "m/replace-nth" xs)))
+      (check-index! "m/replace-nth" n 0 (- (length items) 1))
+      (let (([before after] (list/split-at items n)))
+        (append before (cons x (rest after))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Lists — combining
+  ;; -------------------------------------------------------------------------
+
+  (define (m/interleave-all xs ys)
+    "Interleave two lists, appending the leftover tail of the longer one —
+unlike list/interleave, which stops at the shorter list. No elements are ever
+dropped."
+    (define (go xs ys acc)
+      (cond
+        ((null? xs) (append (reverse acc) ys))
+        ((null? ys) (append (reverse acc) xs))
+        (#t (go (rest xs) (rest ys)
+                (cons (first ys) (cons (first xs) acc))))))
+    (go (as-list "m/interleave-all" xs)
+        (as-list "m/interleave-all" ys)
+        (list)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Lists — extrema by key
+  ;; -------------------------------------------------------------------------
+
+  (define (m/min-by f xs)
+    "Return the element with the smallest key (f x), or nil for an empty (or
+nil) list. Keys are compared with < and must be mutually comparable (all
+numbers or all strings). On ties the first element wins. The element-returning
+counterpart to list/min."
+    (check-fn! "m/min-by" f)
+    ;; Inline (< a b) keeps the polymorphic comparison (numbers and strings);
+    ;; the bare < builtin passed as a value is numeric-only.
+    (extremum-by "m/min-by" (fn (a b) (< a b)) f xs))
+
+  (define (m/max-by f xs)
+    "Return the element with the largest key (f x), or nil for an empty (or
+nil) list. Keys are compared with > and must be mutually comparable (all
+numbers or all strings). On ties the first element wins."
+    (check-fn! "m/max-by" f)
+    (extremum-by "m/max-by" (fn (a b) (> a b)) f xs))
+
+  ;; Shared fold for min-by/max-by: better? is a strict comparison, so equal
+  ;; keys never replace the incumbent — first wins.
+  (define (extremum-by who better? f xs)
+    (let ((items (as-list who xs)))
+      (if (null? items)
+        nil
+        (let ((res (foldl (fn (st x)
+                            (let ((k (f x)))
+                              (if (better? k (get st :key))
+                                {:best x :key k}
+                                st)))
+                          {:best (first items) :key (f (first items))}
+                          (rest items))))
+          (get res :best))))))

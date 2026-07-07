@@ -1,0 +1,96 @@
+;; Tests for sema-elevenlabs — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+;;
+;; Everything up to the live section runs offline. Live tests hit
+;; api.elevenlabs.io and only run when ELEVENLABS_API_KEY is set.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Run a thunk expected to error; return the error message string.
+(define (error-message thunk)
+  (try
+    (begin (thunk) "<no error raised>")
+    (catch e (if (map? e) (get e :message) (str e)))))
+
+;; ---------------------------------------------------------------------------
+;; elevenlabs/client
+;; ---------------------------------------------------------------------------
+
+(define (client-with-explicit-key)
+  (let ((c (elevenlabs/client {:api-key "key_test"})))
+    (test/assert-equal "key_test" (get c :api-key))
+    (test/assert-equal "https://api.elevenlabs.io/v1" (get c :base))))
+
+(define (client-without-key-errors)
+  ;; Only assertable when the env var is not set in this environment.
+  (if (nil? (env "ELEVENLABS_API_KEY"))
+    (test/assert-contains
+      (error-message (fn () (elevenlabs/client)))
+      "ELEVENLABS_API_KEY")
+    (begin
+      (println "  (skipping no-key assertion — ELEVENLABS_API_KEY is set)")
+      (test/assert-true #t))))
+
+;; ---------------------------------------------------------------------------
+;; input validation (fails before any network I/O)
+;; ---------------------------------------------------------------------------
+
+(define offline-client (elevenlabs/client {:api-key "key_test"}))
+
+(define (tts-rejects-non-string-voice)
+  (test/assert-throws (fn () (elevenlabs/text-to-speech offline-client 42 "hello"))))
+
+(define (tts-rejects-empty-text)
+  (test/assert-contains
+    (error-message (fn () (elevenlabs/text-to-speech offline-client "voice-1" "")))
+    "text"))
+
+(define (tts-rejects-non-string-text)
+  (test/assert-throws (fn () (elevenlabs/text-to-speech offline-client "voice-1" nil))))
+
+;; ---------------------------------------------------------------------------
+;; request plumbing (unreachable host → network error raised, no hang)
+;; ---------------------------------------------------------------------------
+
+(define (request-raises-on-unreachable-host)
+  (let ((c {:api-key "k" :base "http://127.0.0.1:9"}))
+    (test/assert-throws (fn () (elevenlabs/voices c)))))
+
+;; ---------------------------------------------------------------------------
+;; Live tests — only when ELEVENLABS_API_KEY is set
+;; ---------------------------------------------------------------------------
+
+(define (live-list-voices)
+  (let ((voices (elevenlabs/voices (elevenlabs/client))))
+    (test/assert-true (list? voices))))
+
+(define (live-text-to-speech-returns-bytes)
+  (let* ((c (elevenlabs/client))
+         (voices (elevenlabs/voices c))
+         (voice-id (get (first voices) :voice-id))
+         (audio (elevenlabs/text-to-speech c voice-id "Hello from Sema.")))
+    (test/assert-true (bytevector? audio))
+    (test/assert-true (> (bytevector-length audio) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Runner
+;; ---------------------------------------------------------------------------
+
+(define offline-tests
+  (list client-with-explicit-key
+        client-without-key-errors
+        tts-rejects-non-string-voice
+        tts-rejects-empty-text
+        tts-rejects-non-string-text
+        request-raises-on-unreachable-host))
+
+(define live-tests
+  (if (nil? (env "ELEVENLABS_API_KEY"))
+    (begin
+      (println "skipping live tests (ELEVENLABS_API_KEY not set)")
+      (list))
+    (list live-list-voices
+          live-text-to-speech-returns-bytes)))
+
+(apply test/run! (append offline-tests live-tests))

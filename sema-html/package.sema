@@ -1,0 +1,119 @@
+;; sema-html — S-expression to HTML generation, inspired by Hiccup
+;;
+;; Nodes are lists whose first element is a keyword tag:
+;;   (list :div {:class "card"} (list :h1 "Hello"))
+;; The attrs map is optional — if the second element is a map it is treated as
+;; attributes, otherwise it is the first child. A child list whose first
+;; element is NOT a keyword is a sequence of nodes and is spliced in place.
+
+(module sema-html
+  (export html/render
+          html/escape
+          html/raw
+          html/doctype
+          html/page)
+
+  ;; Void elements that self-close (no closing tag, children ignored).
+  (define void-elements
+    (list "br" "hr" "img" "input" "meta" "link" "area" "base"
+          "col" "embed" "source" "track" "wbr"))
+
+  (define (void-element? tag)
+    (not (= #f (member tag void-elements))))
+
+  ;; Sentinel for raw (unescaped) strings. A user list that happens to equal
+  ;; (list "__sema_html_raw__" s) collides with this marker — documented in
+  ;; the README as a known limitation.
+  (define raw-marker "__sema_html_raw__")
+
+  (define (html/escape s)
+    "Escape HTML entities in a string: & < > \" and '."
+    (-> s
+        (string/replace "&" "&amp;")
+        (string/replace "<" "&lt;")
+        (string/replace ">" "&gt;")
+        (string/replace "\"" "&quot;")
+        (string/replace "'" "&#39;")))
+
+  (define (html/raw s)
+    "Mark a string as raw HTML that html/render will not escape."
+    (list raw-marker s))
+
+  (define (raw? val)
+    (and (list? val)
+         (= (length val) 2)
+         (string? (first val))
+         (= (first val) raw-marker)))
+
+  (define (html/doctype)
+    "Return the HTML5 doctype declaration."
+    "<!DOCTYPE html>")
+
+  ;; Render one attribute key/value pair, or nil to omit the attribute.
+  ;; #t renders the bare attribute name, #f and nil omit it, keywords render
+  ;; their name, everything else is stringified; values are escaped.
+  (define (render-attr key val)
+    (let ((attr-name (keyword->string key)))
+      (cond
+        ((= val #t) attr-name)
+        ((= val #f) nil)
+        ((nil? val) nil)
+        ((keyword? val)
+         (string-append attr-name "=\"" (html/escape (keyword->string val)) "\""))
+        (#t (string-append attr-name "=\"" (html/escape (str val)) "\"")))))
+
+  ;; Render an attrs map to a string (with leading space if non-empty).
+  ;; Attributes render in sorted key order (map iteration order in Sema).
+  (define (render-attrs attrs)
+    (if (or (nil? attrs) (= (count attrs) 0))
+      ""
+      (let ((parts (filter #(not (nil? %))
+                     (map (fn (entry)
+                            (render-attr (first entry) (nth entry 1)))
+                          (map/entries attrs)))))
+        (if (= (length parts) 0)
+          ""
+          (string-append " " (string/join parts " "))))))
+
+  ;; Render any child value: nil → "", raw → verbatim, strings escaped,
+  ;; numbers stringified, keyword-headed lists → element nodes, other lists →
+  ;; spliced sequences of children, anything else stringified + escaped.
+  (define (render-child child)
+    (cond
+      ((nil? child) "")
+      ((raw? child) (nth child 1))
+      ((string? child) (html/escape child))
+      ((number? child) (str child))
+      ((and (list? child) (not (null? child)) (keyword? (first child)))
+       (render-node child))
+      ((list? child) (string/join (map render-child child) ""))
+      (#t (html/escape (str child)))))
+
+  ;; Render a node. Element nodes are (list :tag attrs? . children) where the
+  ;; attrs map is optional; anything else is rendered as a child value.
+  (define (render-node node)
+    (if (and (list? node) (not (null? node)) (keyword? (first node)))
+      (let* ((tag        (keyword->string (first node)))
+             (tail       (rest node))
+             (has-attrs? (and (not (null? tail)) (map? (first tail))))
+             (attrs      (if has-attrs? (first tail) nil))
+             (children   (if has-attrs? (rest tail) tail)))
+        (if (void-element? tag)
+          (string-append "<" tag (render-attrs attrs) ">")
+          (string-append "<" tag (render-attrs attrs) ">"
+                         (string/join (map render-child children) "")
+                         "</" tag ">")))
+      (render-child node)))
+
+  (define (html/render node)
+    "Convert an s-expression node tree to an HTML string."
+    (render-node node))
+
+  (define (html/page head-children body-children)
+    "Render a full HTML5 page. head-children and body-children are lists of nodes."
+    (let ((head-html (string/join (map render-node head-children) ""))
+          (body-html (string/join (map render-node body-children) "")))
+      (string-append
+        (html/doctype) "\n"
+        "<html><head>" head-html "</head>"
+        "<body>" body-html "</body></html>"))))

@@ -1,0 +1,329 @@
+;; sema-github — GitHub REST API v3 client with pagination and typed errors
+;;
+;; A client is a plain map built by (github/client ...) and passed as the first
+;; argument to every call. Responses are JSON-decoded into keyword-keyed maps;
+;; non-2xx statuses raise an error carrying method, path, status, and the API's
+;; own error message. (github/request ...) is the raw escape hatch for endpoints
+;; the wrappers don't cover.
+
+(module sema-github
+  (export github/client
+          github/request
+          github/paginate
+          github/query-string
+          github/parse-link-header
+          github/user
+          github/get-user
+          github/repo
+          github/repos
+          github/issues
+          github/issue
+          github/create-issue
+          github/comment!
+          github/close-issue!
+          github/pulls
+          github/pull
+          github/releases
+          github/latest-release
+          github/search-repos
+          github/search-issues)
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: percent-encoding (RFC 3986 unreserved set, UTF-8 for the rest)
+  ;; -------------------------------------------------------------------------
+
+  (define hex-digits "0123456789ABCDEF")
+
+  ;; Byte (0-255) → two uppercase hex digits.
+  (define (hex2 n)
+    (string-append
+      (substring hex-digits (floor (/ n 16)) (+ (floor (/ n 16)) 1))
+      (substring hex-digits (mod n 16) (+ (mod n 16) 1))))
+
+  ;; Unicode codepoint → list of UTF-8 byte values.
+  (define (utf8-bytes cp)
+    (cond
+      ((< cp 128) (list cp))
+      ((< cp 2048)
+       (list (+ 192 (floor (/ cp 64)))
+             (+ 128 (mod cp 64))))
+      ((< cp 65536)
+       (list (+ 224 (floor (/ cp 4096)))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))
+      (#t
+       (list (+ 240 (floor (/ cp 262144)))
+             (+ 128 (mod (floor (/ cp 4096)) 64))
+             (+ 128 (mod (floor (/ cp 64)) 64))
+             (+ 128 (mod cp 64))))))
+
+  ;; RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~"
+  (define (unreserved? cp)
+    (or (and (>= cp 48) (<= cp 57))
+        (and (>= cp 65) (<= cp 90))
+        (and (>= cp 97) (<= cp 122))
+        (= cp 45) (= cp 46) (= cp 95) (= cp 126)))
+
+  (define (percent-encode s)
+    (string/join
+      (map (fn (cp)
+             (if (unreserved? cp)
+               (string/from-codepoints (list cp))
+               (string/join
+                 (map (fn (b) (string-append "%" (hex2 b))) (utf8-bytes cp))
+                 "")))
+           (string/codepoints s))
+      ""))
+
+  ;; -------------------------------------------------------------------------
+  ;; Public low-level helpers (useful on their own, and testable offline)
+  ;; -------------------------------------------------------------------------
+
+  (define (key->string k)
+    (cond
+      ((keyword? k) (keyword/to-string k))
+      ((string? k) k)
+      (#t (str k))))
+
+  (define (val->string v)
+    (cond
+      ((string? v) v)
+      ((equal? v #t) "true")
+      ((equal? v #f) "false")
+      (#t (str v))))
+
+  (define (github/query-string params)
+    "Build a percent-encoded query string (no leading ?) from a map. Keyword and string keys both work; #t/#f become \"true\"/\"false\"; nil or an empty map yields \"\"."
+    (if (or (nil? params) (empty? (keys params)))
+      ""
+      (string/join
+        (map (fn (k)
+               (string-append (percent-encode (key->string k))
+                              "="
+                              (percent-encode (val->string (get params k)))))
+             (keys params))
+        "&")))
+
+  (define (github/parse-link-header header)
+    "Parse an RFC 5988 Link header (`<url>; rel=\"next\", ...`) into a map of rel keyword → URL, e.g. {:next \"...\" :last \"...\"}. nil or empty input yields {}."
+    (if (or (nil? header) (string/empty? header))
+      {}
+      (foldl
+        (fn (acc part)
+          (let ((p (string/trim part)))
+            (if (and (string/contains? p "<")
+                     (string/contains? p ">")
+                     (string/contains? p "rel=\""))
+              (assoc acc
+                     (string/to-keyword (string/between p "rel=\"" "\""))
+                     (string/between p "<" ">"))
+              acc)))
+        {}
+        (string/split header ","))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Client
+  ;; -------------------------------------------------------------------------
+
+  (define (github/client . opts)
+    "Build a GitHub API client map. Options: :token (default: GITHUB_TOKEN, then GH_TOKEN env var), :base-url (default \"https://api.github.com\"), :timeout in ms (default 30000). Errors if no token is found."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (token (or (get o :token) (env "GITHUB_TOKEN") (env "GH_TOKEN"))))
+      (when (nil? token)
+        (error "github/client: no token found — pass {:token \"...\"} or set the GITHUB_TOKEN or GH_TOKEN environment variable"))
+      {:token token
+       :base-url (string/chop-end (get o :base-url "https://api.github.com") "/")
+       :timeout (get o :timeout 30000)}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Private: request plumbing
+  ;; -------------------------------------------------------------------------
+
+  (define (client-headers client)
+    {"Authorization" (string-append "Bearer " (:token client))
+     "Accept" "application/vnd.github+json"
+     "X-GitHub-Api-Version" "2022-11-28"
+     "User-Agent" "sema-github"})
+
+  ;; Path may be an API path ("/repos/o/n") or a full URL (pagination links).
+  (define (build-url client path query)
+    (let* ((base (if (string/starts-with? path "http")
+                   path
+                   (string-append (:base-url client)
+                                  (string/ensure-start path "/"))))
+           (qs (github/query-string query)))
+      (if (string/empty? qs)
+        base
+        (string-append base (if (string/contains? base "?") "&" "?") qs))))
+
+  ;; Best error message we can extract from a failed response body.
+  (define (api-error-message body)
+    (let ((decoded (try (json/decode body) (catch e nil))))
+      (if (and (map? decoded) (contains? decoded :message))
+        (get decoded :message)
+        (string/take (string/trim body) 200))))
+
+  ;; Perform the HTTP call; return the raw response map, raising on non-2xx.
+  (define (execute client method path query body)
+    (let* ((url (build-url client path query))
+           (opts {:headers (client-headers client) :timeout (:timeout client)})
+           (resp (if (nil? body)
+                   (http/request method url opts)
+                   (http/request method url opts body)))
+           (status (:status resp)))
+      (if (and (>= status 200) (< status 300))
+        resp
+        (error (format "github: ~a ~a → ~a: ~a"
+                       method path status (api-error-message (:body resp)))))))
+
+  (define (decode-body body)
+    (if (or (nil? body) (string/empty? (string/trim body)))
+      nil
+      (json/decode body)))
+
+  ;; "owner/name" → ("owner" "name"), with a clear error on anything else.
+  (define (parse-repo repo)
+    (when (not (string? repo))
+      (error (format "github: repo must be an \"owner/name\" string — got ~a" repo)))
+    (let ((parts (string/split repo "/")))
+      (when (or (not (= (length parts) 2))
+                (string/empty? (first parts))
+                (string/empty? (last parts)))
+        (error (format "github: invalid repo \"~a\" — expected \"owner/name\"" repo)))
+      parts))
+
+  (define (repo-path repo)
+    (let ((parts (parse-repo repo)))
+      (format "/repos/~a/~a"
+              (percent-encode (first parts))
+              (percent-encode (last parts)))))
+
+  ;; Shared shape for list wrappers: opts keys become query params,
+  ;; :max-pages is peeled off and handed to the paginator.
+  (define (paginated client path opts-list)
+    (let* ((o (if (null? opts-list) {} (first opts-list)))
+           (max-pages (get o :max-pages 10))
+           (query (dissoc o :max-pages)))
+      (github/paginate client path {:query query :max-pages max-pages})))
+
+  (define (opt-map opts-list)
+    (if (null? opts-list) {} (first opts-list)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Escape hatch & pagination
+  ;; -------------------------------------------------------------------------
+
+  (define (github/request client method path . opts)
+    "Make a raw GitHub API request. method is \"GET\"/\"POST\"/\"PATCH\"/..., path an API path (\"/repos/o/r/issues\") or full URL. Options: :query (map → query string), :body (map → JSON body). Returns decoded JSON (nil for empty bodies); raises on non-2xx."
+    (let ((o (opt-map opts)))
+      (decode-body (:body (execute client method path (get o :query) (get o :body))))))
+
+  (define (github/paginate client path . opts)
+    "GET a paginated endpoint, following the Link header's rel=\"next\" and concatenating page results into one list. Options: :query (first-page params, e.g. {:per_page 100}), :max-pages (default 10)."
+    (let* ((o (opt-map opts))
+           (max-pages (get o :max-pages 10)))
+      (let loop ((target path)
+                 (query (get o :query))
+                 (acc (list))
+                 (pages-left max-pages))
+        (let* ((resp (execute client "GET" target query nil))
+               (page (decode-body (:body resp)))
+               (all (append acc (if (list? page) page (list page))))
+               (next (get (github/parse-link-header (get (:headers resp) :link))
+                          :next)))
+          (if (and (not (nil? next)) (> pages-left 1))
+            (loop next nil all (- pages-left 1))
+            all)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Users
+  ;; -------------------------------------------------------------------------
+
+  (define (github/user client)
+    "Fetch the authenticated user (GET /user)."
+    (github/request client "GET" "/user"))
+
+  (define (github/get-user client username)
+    "Fetch a user by username (GET /users/{username})."
+    (github/request client "GET" (string-append "/users/" (percent-encode username))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Repositories
+  ;; -------------------------------------------------------------------------
+
+  (define (github/repo client repo)
+    "Fetch a repository. repo is an \"owner/name\" string."
+    (github/request client "GET" (repo-path repo)))
+
+  (define (github/repos client owner . opts)
+    "List a user's (or org's public) repositories, paginated. opts keys become query params (:type :sort :direction :per_page ...); :max-pages caps pagination (default 10)."
+    (paginated client (string-append "/users/" (percent-encode owner) "/repos") opts))
+
+  ;; -------------------------------------------------------------------------
+  ;; Issues
+  ;; -------------------------------------------------------------------------
+
+  (define (github/issues client repo . opts)
+    "List a repository's issues, paginated. opts keys become query params (:state :labels :per_page ...); :max-pages caps pagination (default 10)."
+    (paginated client (string-append (repo-path repo) "/issues") opts))
+
+  (define (github/issue client repo n)
+    "Fetch a single issue by number."
+    (github/request client "GET" (format "~a/issues/~a" (repo-path repo) n)))
+
+  (define (github/create-issue client repo fields)
+    "Create an issue. fields is a map with :title (required) and optionally :body, :labels, :assignees, :milestone. Returns the created issue."
+    (when (nil? (get fields :title))
+      (error "github/create-issue: fields map must include :title"))
+    (github/request client "POST" (string-append (repo-path repo) "/issues")
+                    {:body fields}))
+
+  (define (github/comment! client repo n body-text)
+    "Add a comment (a string) to issue or pull request number n. Returns the created comment."
+    (github/request client "POST"
+                    (format "~a/issues/~a/comments" (repo-path repo) n)
+                    {:body {:body body-text}}))
+
+  (define (github/close-issue! client repo n)
+    "Close issue number n. Returns the updated issue."
+    (github/request client "PATCH"
+                    (format "~a/issues/~a" (repo-path repo) n)
+                    {:body {:state "closed"}}))
+
+  ;; -------------------------------------------------------------------------
+  ;; Pull requests
+  ;; -------------------------------------------------------------------------
+
+  (define (github/pulls client repo . opts)
+    "List a repository's pull requests, paginated. opts keys become query params (:state :base :head :per_page ...); :max-pages caps pagination (default 10)."
+    (paginated client (string-append (repo-path repo) "/pulls") opts))
+
+  (define (github/pull client repo n)
+    "Fetch a single pull request by number."
+    (github/request client "GET" (format "~a/pulls/~a" (repo-path repo) n)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Releases
+  ;; -------------------------------------------------------------------------
+
+  (define (github/releases client repo . opts)
+    "List a repository's releases, paginated. opts keys become query params (:per_page ...); :max-pages caps pagination (default 10)."
+    (paginated client (string-append (repo-path repo) "/releases") opts))
+
+  (define (github/latest-release client repo)
+    "Fetch a repository's latest published release."
+    (github/request client "GET" (string-append (repo-path repo) "/releases/latest")))
+
+  ;; -------------------------------------------------------------------------
+  ;; Search
+  ;; -------------------------------------------------------------------------
+
+  (define (github/search-repos client q . opts)
+    "Search repositories. Returns the full search result map ({:total_count N :items (...)}), not just the items. opts keys become extra query params (:sort :order :per_page :page)."
+    (github/request client "GET" "/search/repositories"
+                    {:query (assoc (opt-map opts) :q q)}))
+
+  (define (github/search-issues client q . opts)
+    "Search issues and pull requests. Returns the full search result map ({:total_count N :items (...)}). opts keys become extra query params (:sort :order :per_page :page)."
+    (github/request client "GET" "/search/issues"
+                    {:query (assoc (opt-map opts) :q q)})))

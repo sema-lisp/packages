@@ -1,0 +1,80 @@
+(module sema-elevenlabs
+  (export elevenlabs/client
+          elevenlabs/text-to-speech
+          elevenlabs/voices
+          elevenlabs/request)
+
+  ;; Default model used when a caller does not pass :model-id.
+  (define default-model "eleven_multilingual_v2")
+
+  ;; Build the authorization headers for a client. The key is never logged.
+  (define (auth-headers client)
+    {:xi-api-key (get client :api-key)})
+
+  ;; Construct a client; the key falls back to ELEVENLABS_API_KEY.
+  (define (elevenlabs/client . opts)
+    "Build an ElevenLabs client; api-key falls back to ELEVENLABS_API_KEY."
+    (let* ((o (if (null? opts) {} (first opts)))
+           (key (or (get o :api-key) (env "ELEVENLABS_API_KEY"))))
+      (when (not key)
+        (error "elevenlabs: no api key — pass {:api-key \"...\"} or set ELEVENLABS_API_KEY"))
+      {:api-key key :base "https://api.elevenlabs.io/v1"}))
+
+  ;; Low-level JSON request; raises on non-2xx with method/path/status/message.
+  (define (elevenlabs/request client method path body)
+    "Send a JSON request and decode the response; raises on non-2xx."
+    (let* ((url (string-append (get client :base) path))
+           (resp (http/request method url {:headers (auth-headers client)} body))
+           (status (get resp :status))
+           (raw (get resp :body))
+           (data (if (> (string-length raw) 0) (json/decode raw) {})))
+      (if (and (>= status 200) (< status 300))
+        data
+        (error (format "elevenlabs: ~a ~a failed (~a) — ~a" method path status
+                       (request-error-message data))))))
+
+  ;; Pull the human-readable message out of an ElevenLabs error body.
+  (define (request-error-message data)
+    (let ((detail (get data :detail)))
+      (cond
+        ((and detail (map? detail)) (or (get detail :message) "unknown error"))
+        ((string? detail) detail)
+        (else (or (get data :message) "unknown error")))))
+
+  ;; Synthesize speech and return the raw audio bytes.
+  (define (elevenlabs/text-to-speech client voice-id text . opts)
+    "Synthesize speech for text with a voice; returns audio bytes (pair with file/write-bytes)."
+    (when (not (string? voice-id))
+      (error "elevenlabs: voice-id must be a string — pass a voice id from elevenlabs/voices"))
+    (when (or (not (string? text)) (= (string-length text) 0))
+      (error "elevenlabs: text must be a non-empty string — pass the words to speak"))
+    (let* ((o (if (null? opts) {} (first opts)))
+           (model (or (get o :model-id) default-model))
+           (body (let ((b {:text text :model-id model}))
+                   (if (get o :voice-settings)
+                     (assoc b :voice-settings (get o :voice-settings))
+                     b)))
+           (url (string-append (get client :base) "/text-to-speech/" voice-id))
+           (resp (http/post url body {:headers (auth-headers client) :as :bytes}))
+           (status (get resp :status)))
+      (if (and (>= status 200) (< status 300))
+        (get resp :body)
+        (error (format "elevenlabs: POST /text-to-speech/~a failed (~a) — ~a"
+                       voice-id status
+                       (bytes-error-message (get resp :body)))))))
+
+  ;; A non-2xx audio call returns its JSON error body as raw bytes; decode best-effort.
+  (define (bytes-error-message body)
+    (let ((text (cond
+                  ((and (string? body) (> (string-length body) 0)) body)
+                  ((and (bytevector? body) (> (bytevector-length body) 0))
+                   (try (bytevector->string body) (catch e nil)))
+                  (else nil))))
+      (if text
+        (try (request-error-message (json/decode text)) (catch e text))
+        "unknown error")))
+
+  ;; List the voices available to the account.
+  (define (elevenlabs/voices client)
+    "List the voices available to the account; returns the list under :voices."
+    (get (elevenlabs/request client "GET" "/voices" nil) :voices)))

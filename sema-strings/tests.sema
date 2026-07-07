@@ -1,0 +1,399 @@
+;; Tests for sema-strings — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+;; ---------------------------------------------------------------------------
+;; str/constant
+;; ---------------------------------------------------------------------------
+
+(define (constant-from-kebab)
+  (test/assert-equal "FOO_BAR" (str/constant "foo-bar")))
+
+(define (constant-from-camel)
+  (test/assert-equal "FOO_BAR" (str/constant "fooBar")))
+
+(define (constant-from-snake-and-spaces)
+  (test/assert-equal "FOO_BAR_BAZ" (str/constant "foo_bar baz")))
+
+(define (constant-acronym-run)
+  (test/assert-equal "HTTP_SERVER" (str/constant "HTTPServer")))
+
+(define (constant-empty)
+  (test/assert-equal "" (str/constant "")))
+
+(define (constant-single-char)
+  (test/assert-equal "X" (str/constant "x")))
+
+(define (constant-rejects-non-string)
+  (test/assert-throws (fn () (str/constant 42))))
+
+;; ---------------------------------------------------------------------------
+;; str/human
+;; ---------------------------------------------------------------------------
+
+(define (human-from-kebab)
+  (test/assert-equal "Foo bar" (str/human "foo-bar")))
+
+(define (human-from-camel)
+  (test/assert-equal "Foo bar baz" (str/human "fooBarBaz")))
+
+(define (human-lowercases-acronyms)
+  (test/assert-equal "Http server" (str/human "HTTPServer")))
+
+(define (human-empty)
+  (test/assert-equal "" (str/human "")))
+
+(define (human-single-word)
+  (test/assert-equal "Hello" (str/human "hello")))
+
+;; ---------------------------------------------------------------------------
+;; str/slug
+;; ---------------------------------------------------------------------------
+
+(define (slug-basic)
+  (test/assert-equal "hello-world" (str/slug "Hello, World!")))
+
+(define (slug-norwegian)
+  (test/assert-equal "blabaer-og-romme" (str/slug "Blåbær og rømme")))
+
+(define (slug-accents)
+  (test/assert-equal "uber-strasse-cafe" (str/slug "Über Straße Café")))
+
+(define (slug-collapses-and-trims)
+  (test/assert-equal "a-b" (str/slug "  --a  __  b--  ")))
+
+(define (slug-drops-unknown-chars)
+  (test/assert-equal "hello" (str/slug "hello 日本語 😀")))
+
+(define (slug-all-symbols-yields-empty)
+  (test/assert-equal "" (str/slug "!!! ???")))
+
+(define (slug-empty)
+  (test/assert-equal "" (str/slug "")))
+
+(define (slug-keeps-digits)
+  (test/assert-equal "top-10-lists" (str/slug "Top 10 Lists")))
+
+;; ---------------------------------------------------------------------------
+;; str/pad-center
+;; ---------------------------------------------------------------------------
+
+(define (pad-center-even)
+  (test/assert-equal "  hi  " (str/pad-center "hi" 6)))
+
+(define (pad-center-odd-extra-on-right)
+  (test/assert-equal " hi  " (str/pad-center "hi" 5)))
+
+(define (pad-center-custom-char)
+  (test/assert-equal "**x**" (str/pad-center "x" 5 "*")))
+
+(define (pad-center-already-wide)
+  (test/assert-equal "hello" (str/pad-center "hello" 3)))
+
+(define (pad-center-exact-width)
+  (test/assert-equal "hi" (str/pad-center "hi" 2)))
+
+(define (pad-center-empty)
+  (test/assert-equal "--" (str/pad-center "" 2 "-")))
+
+(define (pad-center-counts-chars-not-bytes)
+  ;; "æ" is one character (two UTF-8 bytes) — padding counts characters.
+  (test/assert-equal " æ " (str/pad-center "æ" 3)))
+
+(define (pad-center-rejects-multi-char-pad)
+  (test/assert-throws (fn () (str/pad-center "x" 5 "ab"))))
+
+;; ---------------------------------------------------------------------------
+;; str/truncate
+;; ---------------------------------------------------------------------------
+
+(define (truncate-short-string-unchanged)
+  (test/assert-equal "hi" (str/truncate "hi" 10)))
+
+(define (truncate-exact-length-unchanged)
+  (test/assert-equal "hello" (str/truncate "hello" 5)))
+
+(define (truncate-default-omission)
+  (test/assert-equal "hell…" (str/truncate "hello world" 5)))
+
+(define (truncate-custom-omission)
+  (test/assert-equal "he..." (str/truncate "hello world" 5 {:omission "..."})))
+
+(define (truncate-never-exceeds-max)
+  (test/assert-equal 5 (string-length (str/truncate "hello world" 5 {:omission "..."}))))
+
+(define (truncate-omission-wider-than-max)
+  (test/assert-equal ".." (str/truncate "hello" 2 {:omission "..."})))
+
+(define (truncate-to-zero)
+  (test/assert-equal "" (str/truncate "hello" 0)))
+
+(define (truncate-empty)
+  (test/assert-equal "" (str/truncate "" 5)))
+
+(define (truncate-counts-chars-not-bytes)
+  ;; 5 multibyte characters truncated to 3: two kept + one-char omission.
+  (test/assert-equal "æø…" (str/truncate "æøåæø" 3)))
+
+(define (truncate-rejects-negative-max)
+  (test/assert-throws (fn () (str/truncate "hello" -1))))
+
+;; ---------------------------------------------------------------------------
+;; str/wrap
+;; ---------------------------------------------------------------------------
+
+(define (wrap-basic)
+  (test/assert-equal "the quick\nbrown fox" (str/wrap "the quick brown fox" 10)))
+
+(define (wrap-fits-on-one-line)
+  (test/assert-equal "hello world" (str/wrap "hello world" 80)))
+
+(define (wrap-long-word-unbroken)
+  (test/assert-equal "a\nsupercalifragilistic\nword"
+                     (str/wrap "a supercalifragilistic word" 5)))
+
+(define (wrap-collapses-whitespace-runs)
+  (test/assert-equal "a b\nc" (str/wrap "a   b \n  c" 3)))
+
+(define (wrap-empty)
+  (test/assert-equal "" (str/wrap "" 10)))
+
+(define (wrap-whitespace-only)
+  (test/assert-equal "" (str/wrap "   \n  " 10)))
+
+(define (wrap-single-word)
+  (test/assert-equal "hello" (str/wrap "hello" 3)))
+
+(define (wrap-rejects-zero-width)
+  (test/assert-throws (fn () (str/wrap "hello" 0))))
+
+;; ---------------------------------------------------------------------------
+;; str/levenshtein
+;; ---------------------------------------------------------------------------
+
+(define (levenshtein-identical)
+  (test/assert-equal 0 (str/levenshtein "kitten" "kitten")))
+
+(define (levenshtein-classic)
+  (test/assert-equal 3 (str/levenshtein "kitten" "sitting")))
+
+(define (levenshtein-empty-left)
+  (test/assert-equal 5 (str/levenshtein "" "hello")))
+
+(define (levenshtein-empty-right)
+  (test/assert-equal 5 (str/levenshtein "hello" "")))
+
+(define (levenshtein-both-empty)
+  (test/assert-equal 0 (str/levenshtein "" "")))
+
+(define (levenshtein-single-substitution)
+  (test/assert-equal 1 (str/levenshtein "cat" "car")))
+
+(define (levenshtein-insertion)
+  (test/assert-equal 1 (str/levenshtein "cat" "cats")))
+
+(define (levenshtein-symmetric)
+  (test/assert-equal (str/levenshtein "flaw" "lawn") (str/levenshtein "lawn" "flaw")))
+
+(define (levenshtein-unicode-chars)
+  ;; æ vs a is one substitution — distances are per character, not per byte.
+  (test/assert-equal 1 (str/levenshtein "blæ" "bla")))
+
+(define (levenshtein-rejects-non-string)
+  (test/assert-throws (fn () (str/levenshtein "a" 1))))
+
+;; ---------------------------------------------------------------------------
+;; str/blank? & str/numeric?
+;; ---------------------------------------------------------------------------
+
+(define (blank-nil)
+  (test/assert-true (str/blank? nil)))
+
+(define (blank-empty)
+  (test/assert-true (str/blank? "")))
+
+(define (blank-whitespace-only)
+  (test/assert-true (str/blank? " \t\n ")))
+
+(define (blank-non-blank)
+  (test/assert-false (str/blank? " x ")))
+
+(define (blank-rejects-non-string)
+  (test/assert-throws (fn () (str/blank? 42))))
+
+(define (numeric-digits)
+  (test/assert-true (str/numeric? "0123456789")))
+
+(define (numeric-single-digit)
+  (test/assert-true (str/numeric? "7")))
+
+(define (numeric-rejects-empty)
+  (test/assert-false (str/numeric? "")))
+
+(define (numeric-rejects-float)
+  (test/assert-false (str/numeric? "3.14")))
+
+(define (numeric-rejects-sign)
+  (test/assert-false (str/numeric? "-2")))
+
+(define (numeric-rejects-letters)
+  (test/assert-false (str/numeric? "12a")))
+
+;; ---------------------------------------------------------------------------
+;; str/unlines
+;; ---------------------------------------------------------------------------
+
+(define (unlines-basic)
+  (test/assert-equal "a\nb\nc" (str/unlines (list "a" "b" "c"))))
+
+(define (unlines-single)
+  (test/assert-equal "solo" (str/unlines (list "solo"))))
+
+(define (unlines-empty-list)
+  (test/assert-equal "" (str/unlines (list))))
+
+(define (unlines-roundtrips-stdlib-lines)
+  (test/assert-equal "a\nb" (str/unlines (string/lines "a\nb\n"))))
+
+(define (unlines-rejects-non-list)
+  (test/assert-throws (fn () (str/unlines "a\nb"))))
+
+;; ---------------------------------------------------------------------------
+;; str/ordinal
+;; ---------------------------------------------------------------------------
+
+(define (ordinal-st-nd-rd-th)
+  (test/assert-equal (list "1st" "2nd" "3rd" "4th")
+                     (map str/ordinal (list 1 2 3 4))))
+
+(define (ordinal-teens-are-th)
+  (test/assert-equal (list "11th" "12th" "13th")
+                     (map str/ordinal (list 11 12 13))))
+
+(define (ordinal-twenty-one)
+  (test/assert-equal "21st" (str/ordinal 21)))
+
+(define (ordinal-hundred-teens)
+  (test/assert-equal "111th" (str/ordinal 111)))
+
+(define (ordinal-zero)
+  (test/assert-equal "0th" (str/ordinal 0)))
+
+(define (ordinal-negative)
+  (test/assert-equal "-2nd" (str/ordinal -2)))
+
+(define (ordinal-rejects-non-integer)
+  (test/assert-throws (fn () (str/ordinal 1.5))))
+
+;; ---------------------------------------------------------------------------
+;; str/pluralize
+;; ---------------------------------------------------------------------------
+
+(define (pluralize-singular)
+  (test/assert-equal "1 file" (str/pluralize 1 "file")))
+
+(define (pluralize-plural)
+  (test/assert-equal "3 files" (str/pluralize 3 "file")))
+
+(define (pluralize-zero-is-plural)
+  (test/assert-equal "0 files" (str/pluralize 0 "file")))
+
+(define (pluralize-explicit-plural)
+  (test/assert-equal "2 people" (str/pluralize 2 "person" "people")))
+
+(define (pluralize-explicit-plural-singular)
+  (test/assert-equal "1 person" (str/pluralize 1 "person" "people")))
+
+(define (pluralize-rejects-non-string-word)
+  (test/assert-throws (fn () (str/pluralize 2 42))))
+
+;; ---------------------------------------------------------------------------
+
+(test/run!
+  constant-from-kebab
+  constant-from-camel
+  constant-from-snake-and-spaces
+  constant-acronym-run
+  constant-empty
+  constant-single-char
+  constant-rejects-non-string
+  human-from-kebab
+  human-from-camel
+  human-lowercases-acronyms
+  human-empty
+  human-single-word
+  slug-basic
+  slug-norwegian
+  slug-accents
+  slug-collapses-and-trims
+  slug-drops-unknown-chars
+  slug-all-symbols-yields-empty
+  slug-empty
+  slug-keeps-digits
+  pad-center-even
+  pad-center-odd-extra-on-right
+  pad-center-custom-char
+  pad-center-already-wide
+  pad-center-exact-width
+  pad-center-empty
+  pad-center-counts-chars-not-bytes
+  pad-center-rejects-multi-char-pad
+  truncate-short-string-unchanged
+  truncate-exact-length-unchanged
+  truncate-default-omission
+  truncate-custom-omission
+  truncate-never-exceeds-max
+  truncate-omission-wider-than-max
+  truncate-to-zero
+  truncate-empty
+  truncate-counts-chars-not-bytes
+  truncate-rejects-negative-max
+  wrap-basic
+  wrap-fits-on-one-line
+  wrap-long-word-unbroken
+  wrap-collapses-whitespace-runs
+  wrap-empty
+  wrap-whitespace-only
+  wrap-single-word
+  wrap-rejects-zero-width
+  levenshtein-identical
+  levenshtein-classic
+  levenshtein-empty-left
+  levenshtein-empty-right
+  levenshtein-both-empty
+  levenshtein-single-substitution
+  levenshtein-insertion
+  levenshtein-symmetric
+  levenshtein-unicode-chars
+  levenshtein-rejects-non-string
+  blank-nil
+  blank-empty
+  blank-whitespace-only
+  blank-non-blank
+  blank-rejects-non-string
+  numeric-digits
+  numeric-single-digit
+  numeric-rejects-empty
+  numeric-rejects-float
+  numeric-rejects-sign
+  numeric-rejects-letters
+  unlines-basic
+  unlines-single
+  unlines-empty-list
+  unlines-roundtrips-stdlib-lines
+  unlines-rejects-non-list
+  ordinal-st-nd-rd-th
+  ordinal-teens-are-th
+  ordinal-twenty-one
+  ordinal-hundred-teens
+  ordinal-zero
+  ordinal-negative
+  ordinal-rejects-non-integer
+  pluralize-singular
+  pluralize-plural
+  pluralize-zero-is-plural
+  pluralize-explicit-plural
+  pluralize-explicit-plural-singular
+  pluralize-rejects-non-string-word)

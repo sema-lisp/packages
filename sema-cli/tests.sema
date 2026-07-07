@@ -1,0 +1,268 @@
+;; Tests for sema-cli — run with: sema tests.sema
+;; Requires sema-test: sema pkg add sema-test
+
+(import "./package.sema")
+(import "sema-test")
+
+(define spec
+  (list {:name "host"    :short "H" :type :string :default "localhost" :help "Hostname"}
+        {:name "port"    :short "p" :type :int    :default 3000        :help "Port number"}
+        {:name "rate"    :short "r" :type :float                       :help "Rate limit"}
+        {:name "out"     :short "o" :type :string :required #t         :help "Output file"}
+        {:name "verbose" :short "v" :type :bool                        :help "Verbose output"}
+        {:name "quiet"   :short "q" :type :bool                        :help "Quiet output"}))
+
+;; A spec with nothing required, for tests that don't care about --out.
+(define lax-spec
+  (list {:name "port"    :short "p" :type :int  :default 3000 :help "Port"}
+        {:name "verbose" :short "v" :type :bool               :help "Verbose"}
+        {:name "quiet"   :short "q" :type :bool               :help "Quiet"}
+        {:name "force"   :short "f" :type :bool               :help "Force"}))
+
+;; ---------------------------------------------------------------------------
+;; Long and short options
+;; ---------------------------------------------------------------------------
+
+(define (parse-long-with-value)
+  (let ((r (cli/parse spec (list "--out" "a.txt" "--host" "example.com"))))
+    (test/assert-equal "example.com" (get r :host))
+    (test/assert-equal "a.txt" (get r :out))))
+
+(define (parse-long-equals-form)
+  (let ((r (cli/parse spec (list "--out=b.txt" "--port=8080"))))
+    (test/assert-equal "b.txt" (get r :out))
+    (test/assert-equal 8080 (get r :port))))
+
+(define (parse-short-with-value)
+  (let ((r (cli/parse spec (list "-o" "c.txt" "-p" "9090"))))
+    (test/assert-equal "c.txt" (get r :out))
+    (test/assert-equal 9090 (get r :port))))
+
+(define (short-option-keys-by-long-name)
+  ;; -H and --host must land under :host, never :H
+  (let ((r (cli/parse spec (list "-o" "x" "-H" "far.example"))))
+    (test/assert-equal "far.example" (get r :host))
+    (test/assert-true (nil? (get r :H)))))
+
+(define (equals-form-with-short-name-keys-by-long-name)
+  (let ((r (cli/parse spec (list "-o" "x" "--p=1234"))))
+    (test/assert-equal 1234 (get r :port))
+    (test/assert-true (nil? (get r :p)))))
+
+;; ---------------------------------------------------------------------------
+;; Types and defaults
+;; ---------------------------------------------------------------------------
+
+(define (int-coercion)
+  (test/assert-equal 42 (get (cli/parse spec (list "-o" "x" "--port" "42")) :port)))
+
+(define (int-rejects-non-numeric)
+  (test/assert-throws (fn () (cli/parse spec (list "-o" "x" "--port" "abc")))))
+
+(define (int-rejects-float-value)
+  (test/assert-throws (fn () (cli/parse spec (list "-o" "x" "--port" "3.5")))))
+
+(define (float-coercion)
+  (test/assert-near 2.5 (get (cli/parse spec (list "-o" "x" "--rate" "2.5")) :rate) 0.0001))
+
+(define (float-rejects-non-numeric)
+  (test/assert-throws (fn () (cli/parse spec (list "-o" "x" "--rate" "fast")))))
+
+(define (defaults-applied)
+  (let ((r (cli/parse spec (list "-o" "x"))))
+    (test/assert-equal "localhost" (get r :host))
+    (test/assert-equal 3000 (get r :port))
+    (test/assert-false (get r :verbose))))
+
+(define (optional-without-default-is-absent)
+  ;; :rate has no default and is not required — simply absent from the result
+  (let ((r (cli/parse spec (list "-o" "x"))))
+    (test/assert-true (nil? (get r :rate)))))
+
+;; ---------------------------------------------------------------------------
+;; Booleans
+;; ---------------------------------------------------------------------------
+
+(define (bool-flag-presence)
+  (test/assert-true (get (cli/parse spec (list "-o" "x" "--verbose")) :verbose)))
+
+(define (bool-flag-short)
+  (test/assert-true (get (cli/parse spec (list "-o" "x" "-v")) :verbose)))
+
+(define (bool-flag-defaults-false)
+  (test/assert-false (get (cli/parse spec (list "-o" "x")) :verbose)))
+
+(define (combined-short-bool-flags)
+  (let ((r (cli/parse lax-spec (list "-vqf"))))
+    (test/assert-true (get r :verbose))
+    (test/assert-true (get r :quiet))
+    (test/assert-true (get r :force))))
+
+(define (combined-short-flags-with-non-bool-error)
+  ;; "p" is not a bool, so -vp is not a valid combination
+  (test/assert-throws (fn () (cli/parse lax-spec (list "-vp")))))
+
+(define (combined-short-flags-unknown-char-error)
+  (test/assert-throws (fn () (cli/parse lax-spec (list "-vz")))))
+
+;; ---------------------------------------------------------------------------
+;; Required options
+;; ---------------------------------------------------------------------------
+
+(define (required-missing-errors)
+  (test/assert-throws (fn () (cli/parse spec (list "--verbose")))))
+
+(define (required-error-mentions-option)
+  (let ((msg (try (begin (cli/parse spec (list)) "")
+                  (catch e (get e :message (str e))))))
+    (test/assert-contains msg "--out")))
+
+(define (required-satisfied)
+  (test/assert-equal "y" (get (cli/parse spec (list "--out" "y")) :out)))
+
+;; ---------------------------------------------------------------------------
+;; Positionals, --, negative numbers
+;; ---------------------------------------------------------------------------
+
+(define (positional-args-collected)
+  (test/assert-equal (list "in.txt" "extra")
+                     (get (cli/parse spec (list "in.txt" "-o" "x" "extra")) :args)))
+
+(define (double-dash-stops-parsing)
+  (let ((r (cli/parse spec (list "-o" "x" "--" "--verbose" "-p"))))
+    (test/assert-false (get r :verbose))
+    (test/assert-equal (list "--verbose" "-p") (get r :args))))
+
+(define (negative-int-is-positional)
+  (test/assert-equal (list "-5") (get (cli/parse lax-spec (list "-5")) :args)))
+
+(define (negative-float-is-positional)
+  (test/assert-equal (list "-2.5") (get (cli/parse lax-spec (list "-2.5")) :args)))
+
+(define (negative-number-as-option-value)
+  (test/assert-equal -5 (get (cli/parse lax-spec (list "--port" "-5")) :port)))
+
+;; ---------------------------------------------------------------------------
+;; Errors
+;; ---------------------------------------------------------------------------
+
+(define (unknown-long-option-errors)
+  (test/assert-throws (fn () (cli/parse lax-spec (list "--nope")))))
+
+(define (unknown-short-option-errors)
+  (test/assert-throws (fn () (cli/parse lax-spec (list "-z")))))
+
+(define (missing-value-errors)
+  (test/assert-throws (fn () (cli/parse lax-spec (list "--port")))))
+
+(define (error-is-map-with-message)
+  ;; cli/parse! relies on caught errors being maps with :message
+  (let ((e (try (begin (cli/parse lax-spec (list "--nope")) nil)
+                (catch err err))))
+    (test/assert-true (map? e))
+    (test/assert-contains (get e :message) "--nope")))
+
+;; ---------------------------------------------------------------------------
+;; Help text
+;; ---------------------------------------------------------------------------
+
+(define (help-contains-options)
+  (let ((h (cli/help spec "myapp" "A demo app")))
+    (test/assert-contains h "myapp — A demo app")
+    (test/assert-contains h "-H, --host <str>")
+    (test/assert-contains h "-p, --port <int>")
+    (test/assert-contains h "-r, --rate <float>")
+    (test/assert-contains h "(default: 3000)")
+    (test/assert-contains h "(required)")
+    (test/assert-contains h "-h, --help")))
+
+(define (help-marks-bool-without-type)
+  (let ((h (cli/help spec "myapp" "A demo app")))
+    (test/assert-contains h "-v, --verbose  Verbose output")))
+
+;; ---------------------------------------------------------------------------
+;; Subcommand dispatch
+;; ---------------------------------------------------------------------------
+
+(define commands
+  (list {:name "add"
+         :help "Add two numbers"
+         :spec (list {:name "round" :type :bool :help "Round the result"})
+         :run  (fn (o)
+                 (let ((nums (map string->number (get o :args))))
+                   (foldl + 0 nums)))}
+        {:name "greet"
+         :help "Greet someone"
+         :spec (list {:name "name" :type :string :default "world" :help "Who"})
+         :run  (fn (o) (format "hello ~a" (get o :name)))}))
+
+(define (dispatch-runs-command)
+  (test/assert-equal 7 (cli/dispatch commands (list "add" "3" "4"))))
+
+(define (dispatch-parses-command-options)
+  (test/assert-equal "hello ada"
+                     (cli/dispatch commands (list "greet" "--name" "ada"))))
+
+(define (dispatch-command-defaults)
+  (test/assert-equal "hello world" (cli/dispatch commands (list "greet"))))
+
+(define (dispatch-unknown-command-errors)
+  (test/assert-throws (fn () (cli/dispatch commands (list "frobnicate")))))
+
+(define (dispatch-help-returns-nil)
+  (test/assert-true (nil? (cli/dispatch commands (list "help")
+                                        {:program "calc" :description "Tiny calc"}))))
+
+(define (dispatch-negative-positional)
+  (test/assert-equal -1 (cli/dispatch commands (list "add" "3" "-4"))))
+
+;; ---------------------------------------------------------------------------
+;; cli/args
+;; ---------------------------------------------------------------------------
+
+(define (args-strips-interpreter-and-script)
+  ;; under `sema tests.sema`, argv is ("sema" "tests.sema") → no script args
+  (test/assert-equal (list) (cli/args)))
+
+;; ---------------------------------------------------------------------------
+
+(test/run!
+  args-strips-interpreter-and-script
+  parse-long-with-value
+  parse-long-equals-form
+  parse-short-with-value
+  short-option-keys-by-long-name
+  equals-form-with-short-name-keys-by-long-name
+  int-coercion
+  int-rejects-non-numeric
+  int-rejects-float-value
+  float-coercion
+  float-rejects-non-numeric
+  defaults-applied
+  optional-without-default-is-absent
+  bool-flag-presence
+  bool-flag-short
+  bool-flag-defaults-false
+  combined-short-bool-flags
+  combined-short-flags-with-non-bool-error
+  combined-short-flags-unknown-char-error
+  required-missing-errors
+  required-error-mentions-option
+  required-satisfied
+  positional-args-collected
+  double-dash-stops-parsing
+  negative-int-is-positional
+  negative-float-is-positional
+  negative-number-as-option-value
+  unknown-long-option-errors
+  unknown-short-option-errors
+  missing-value-errors
+  error-is-map-with-message
+  help-contains-options
+  help-marks-bool-without-type
+  dispatch-runs-command
+  dispatch-parses-command-options
+  dispatch-command-defaults
+  dispatch-unknown-command-errors
+  dispatch-help-returns-nil
+  dispatch-negative-positional)
