@@ -43,7 +43,8 @@ for dir in sema-*/; do
     continue
   fi
 
-  out=$(cd "$dir" && sema pkg publish "${REGISTRY_ARGS[@]}" 2>&1)
+  # `${arr[@]+...}` expands to nothing on an empty array (bash 3.2-safe under set -u).
+  out=$(cd "$dir" && sema pkg publish ${REGISTRY_ARGS[@]+"${REGISTRY_ARGS[@]}"} 2>&1)
   if [ $? -eq 0 ]; then
     echo "✓ published"
     published=$((published + 1))
