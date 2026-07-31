@@ -1,0 +1,118 @@
+;; sema-policies — reusable deterministic policies for Sema workflows.
+
+(module sema-policies
+  (export policies/model-allowlist
+          policies/tool-allowlist
+          policies/read-only-repository
+          policies/output-contract
+          policies/no-tools
+          policies/no-sensitive-data-to-models
+          policies/public-content
+          policies/public-sector-rag
+          policies/ai-act-docs-lite)
+
+  (define (named-policy name rules)
+    (assoc (assoc rules :__policy-name name) :__policy-version 1))
+
+  (define (non-empty-sequence? value)
+    (and (or (list? value) (vector? value)) (not (empty? value))))
+
+  (define (policies/model-allowlist identities . opts)
+    "Allow only the provider/model identities in identities. Options: :on-deny is :fail (default) or :skip for fallback routing."
+    (when (not (non-empty-sequence? identities))
+      (error "policies/model-allowlist: identities must be a non-empty list or vector — use provider/model strings"))
+    (let ((o (if (null? opts) {} (first opts))))
+      (when (not (map? o))
+        (error "policies/model-allowlist: options must be a map — use {:on-deny :fail}"))
+      (named-policy
+        "policies/model-allowlist"
+        {:models {:default :deny
+                  :allow identities
+                  :on-deny (get o :on-deny :fail)}})))
+
+  (define (policies/tool-allowlist rules . opts)
+    "Allow only tools in rules, where each map key is a tool name and each value is its argument constraint map. Options: :on-deny is :tool-error (default) or :fail."
+    (when (or (not (map? rules)) (empty? rules))
+      (error "policies/tool-allowlist: rules must be a non-empty map — map each allowed tool name to its constraints"))
+    (let ((o (if (null? opts) {} (first opts))))
+      (when (not (map? o))
+        (error "policies/tool-allowlist: options must be a map — use {:on-deny :tool-error}"))
+      (named-policy
+        "policies/tool-allowlist"
+        {:tools {:default :deny
+                 :allow rules
+                 :on-deny (get o :on-deny :tool-error)}})))
+
+  (define (policies/read-only-repository paths)
+    "Allow declared file-read subjects only within paths, and deny writes, deletes, commands, network requests, and external actions."
+    (when (not (non-empty-sequence? paths))
+      (error "policies/read-only-repository: paths must be a non-empty list or vector — use workspace-relative glob strings"))
+    (named-policy
+      "policies/read-only-repository"
+      {:subjects
+       {:default :deny
+        :allow [{:kind :file-read :paths paths}]
+        :deny [{:kind :file-write}
+               {:kind :file-delete}
+               {:kind :command}
+               {:kind :network-request}
+               {:kind :external-action}]}}))
+
+  (define (policies/output-contract contract)
+    "Require an output contract map using :schema, :require, :max-length, :forbid, :detect, :actions, and/or :action."
+    (when (or (not (map? contract)) (empty? contract))
+      (error "policies/output-contract: contract must be a non-empty map — provide at least one output constraint"))
+    (named-policy "policies/output-contract" {:output contract}))
+
+  (define policies/no-tools
+    (named-policy
+      "policies/no-tools"
+      {:tools {:default :deny :on-deny :fail}}))
+
+  (define policies/no-sensitive-data-to-models
+    (named-policy
+      "policies/no-sensitive-data-to-models"
+      {:input
+       {:detect [:secret :payment-card :email :phone :ipv4]
+        :actions {:secret :block
+                  :payment-card :block
+                  :email :redact
+                  :phone :redact
+                  :ipv4 :redact}}}))
+
+  (define policies/public-content
+    (named-policy
+      "policies/public-content"
+      {:input
+       {:detect [:secret :payment-card :email :phone :ipv4]}
+       :output
+       {:detect [:secret :payment-card :email :phone :ipv4]}}))
+
+  (define policies/public-sector-rag
+    (named-policy
+      "policies/public-sector-rag"
+      {:metadata {:require [:owner :data-classification :source]}
+       :input
+       {:detect [:secret :payment-card :email :phone :ipv4]
+        :actions {:secret :block
+                  :payment-card :block
+                  :email :redact
+                  :phone :redact
+                  :ipv4 :redact}}
+       :output
+       {:detect [:secret :payment-card :email :phone]
+        :schema {:answer {:type :string}
+                 :sources {:type :list}}
+        :require [:answer :sources]}
+       :completion {:require-events [:checkpoint]}}))
+
+  (define policies/ai-act-docs-lite
+    (named-policy
+      "policies/ai-act-docs-lite"
+      {:metadata {:require [:owner :risk-tier :intended-purpose]}
+       :output
+       {:schema {:decision {:type :string}
+                 :rationale {:type :string}
+                 :sources {:type :list}}
+        :require [:decision :rationale :sources]}
+       :completion {:require-events [:checkpoint]}})))

@@ -1,0 +1,75 @@
+;; Tests for sema-policies. Run with: sema tests.sema
+
+(import "./package.sema")
+(import "sema-test")
+
+(define (constructors-build-strict-policies)
+  (let ((models (policies/model-allowlist ["openai/gpt-5"]))
+        (tools (policies/tool-allowlist {"read-file" {:paths ["src/**"]}}))
+        (repository (policies/read-only-repository ["src/**" "Cargo.toml"]))
+        (contract (policies/output-contract
+                    {:schema {:answer {:type :string}}
+                     :require [:answer]})))
+    (test/assert-equal :deny (get (get models :models) :default))
+    (test/assert-equal :tool-error (get (get tools :tools) :on-deny))
+    (test/assert-equal :file-read
+      (get (first (get (get repository :subjects) :allow)) :kind))
+    (test/assert-equal [:answer] (get (get contract :output) :require))))
+
+(define (constructors-reject-empty-input)
+  (test/assert-throws (fn () (policies/model-allowlist [])))
+  (test/assert-throws (fn () (policies/tool-allowlist {})))
+  (test/assert-throws (fn () (policies/read-only-repository [])))
+  (test/assert-throws (fn () (policies/output-contract {}))))
+
+(define (fixed-profiles-carry-stable-names)
+  (test/assert-equal "policies/no-tools"
+    (get policies/no-tools :__policy-name))
+  (test/assert-equal "policies/no-sensitive-data-to-models"
+    (get policies/no-sensitive-data-to-models :__policy-name))
+  (test/assert-equal "policies/public-content"
+    (get policies/public-content :__policy-name))
+  (test/assert-equal "policies/public-sector-rag"
+    (get policies/public-sector-rag :__policy-name))
+  (test/assert-equal "policies/ai-act-docs-lite"
+    (get policies/ai-act-docs-lite :__policy-name)))
+
+(define (fixed-profiles-compile-in-workflows)
+  (let ((no-tools
+          (defworkflow package-no-tools "compile no-tools"
+            {:policy policies/no-tools}
+            (phase "Check")
+            {:status :success}))
+        (public
+          (defworkflow package-public-content "compile public-content"
+            {:policy policies/public-content}
+            (phase "Check")
+            {:status :success}))
+        (rag
+          (defworkflow package-public-sector-rag "compile public-sector-rag"
+            {:policy policies/public-sector-rag
+             :owner "records-team"
+             :data-classification "internal"
+             :source "fixture"}
+            (phase "Check")
+            (checkpoint :evidence #t)
+            {:status :success}))
+        (docs
+          (defworkflow package-ai-act-docs "compile ai-act-docs-lite"
+            {:policy policies/ai-act-docs-lite
+             :owner "risk-team"
+             :risk-tier "limited"
+             :intended-purpose "package test"}
+            (phase "Check")
+            (checkpoint :evidence #t)
+            {:status :success})))
+    (test/assert-equal :success (get no-tools :status))
+    (test/assert-equal :success (get public :status))
+    (test/assert-equal :success (get rag :status))
+    (test/assert-equal :success (get docs :status))))
+
+(test/run!
+  constructors-build-strict-policies
+  constructors-reject-empty-input
+  fixed-profiles-carry-stable-names
+  fixed-profiles-compile-in-workflows)

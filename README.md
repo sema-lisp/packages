@@ -37,6 +37,7 @@ tools, media. All are thin REST clients over Sema's HTTP + JSON stdlib.
 
 | Package | Description |
 |---|---|
+| `sema-policies` | Reusable least-privilege, content-safety, output, and workflow-evidence policies |
 | `sema-medley` | Utility belt: map/list transformations the stdlib doesn't cover |
 | `sema-strings` | Case conversion, slugs, padding, wrapping, string distance |
 | `sema-test` | Test framework — define, run, and report tests |

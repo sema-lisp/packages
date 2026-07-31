@@ -1,0 +1,12 @@
+(import "../package.sema")
+
+(define project-policy
+  (list
+    (policies/model-allowlist ["openai/gpt-5"])
+    (policies/read-only-repository ["src/**" "Cargo.toml"])
+    policies/no-sensitive-data-to-models))
+
+(defworkflow inspect "Inspect a repository"
+  {:policy project-policy}
+  (phase "Inspect")
+  {:status :success})
