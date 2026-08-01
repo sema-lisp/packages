@@ -1,15 +1,38 @@
 ;; sema-policies — reusable deterministic policies for Sema workflows.
 
 (module sema-policies
-  (export policies/model-allowlist
-          policies/tool-allowlist
-          policies/read-only-repository
-          policies/output-contract
-          policies/no-tools
-          policies/no-sensitive-data-to-models
-          policies/public-content
-          policies/public-sector-rag
-          policies/ai-act-docs-lite)
+  (export
+    policies/model-allowlist
+    policies/tool-allowlist
+    policies/subject-allowlist
+    policies/file-read-rule
+    policies/file-write-rule
+    policies/file-delete-rule
+    policies/network-rule
+    policies/command-rule
+    policies/external-action-rule
+    policies/input-controls
+    policies/evidence-requirements
+    policies/read-only-repository
+    policies/safe-code-agent
+    policies/customer-support-safe
+    policies/output-contract
+    policies/no-tools
+    policies/no-file-write-tools
+    policies/no-network-tools
+    policies/no-command-tools
+    policies/no-external-action-tools
+    policies/no-sensitive-data-to-models
+    policies/public-content
+    policies/reviewable-output
+    policies/certainty-audit
+    policies/no-placeholder-output
+    policies/human-reviewed-run
+    policies/change-controlled
+    policies/public-sector-rag
+    policies/ai-act-docs-lite
+    policies/ai-act-human-oversight
+    policies/employment-assist)
 
   (define (named-policy name rules)
     (assoc (assoc rules :__policy-name name) :__policy-version 1))
@@ -17,102 +40,387 @@
   (define (non-empty-sequence? value)
     (and (or (list? value) (vector? value)) (not (empty? value))))
 
+  (define (constraint? value)
+    (or (and (map? value) (not (empty? value)))
+      (non-empty-sequence? value)))
+
+  (define (single-options who opts allowed)
+    (when (> (length opts) 1)
+      (error (format "~a: expected at most one options map" who)))
+    (let ((options (if (null? opts) {} (first opts))))
+      (when (not (map? options))
+        (error (format "~a: options must be a map" who)))
+      (let ((unknown
+              (filter (fn (key) (not (member key allowed))) (keys options))))
+        (when (not (null? unknown))
+          (error (format "~a: unknown option ~a" who (first unknown)))))
+      options))
+
+  (define (require-constraint who label value)
+    (when (not (constraint? value))
+      (error
+        (format "~a: ~a must be a non-empty selector map, list, or vector"
+          who
+          label))))
+
+  (define (require-optional-sequence who label value)
+    (when (not (or (list? value) (vector? value)))
+      (error (format "~a: ~a must be a list or vector" who label))))
+
   (define (policies/model-allowlist identities . opts)
     "Allow only the provider/model identities in identities. Options: :on-deny is :fail (default) or :skip for fallback routing."
     (when (not (non-empty-sequence? identities))
-      (error "policies/model-allowlist: identities must be a non-empty list or vector — use provider/model strings"))
-    (let ((o (if (null? opts) {} (first opts))))
-      (when (not (map? o))
-        (error "policies/model-allowlist: options must be a map — use {:on-deny :fail}"))
-      (named-policy
-        "policies/model-allowlist"
+      (error
+        "policies/model-allowlist: identities must be a non-empty list or vector — use provider/model strings"))
+    (let ((o (single-options "policies/model-allowlist" opts [:on-deny])))
+      (named-policy "policies/model-allowlist"
         {:models {:default :deny
-                  :allow identities
-                  :on-deny (get o :on-deny :fail)}})))
+          :allow identities
+          :on-deny (get o :on-deny :fail)}})))
 
   (define (policies/tool-allowlist rules . opts)
     "Allow only tools in rules, where each map key is a tool name and each value is its argument constraint map. Options: :on-deny is :tool-error (default) or :fail."
     (when (or (not (map? rules)) (empty? rules))
-      (error "policies/tool-allowlist: rules must be a non-empty map — map each allowed tool name to its constraints"))
-    (let ((o (if (null? opts) {} (first opts))))
-      (when (not (map? o))
-        (error "policies/tool-allowlist: options must be a map — use {:on-deny :tool-error}"))
-      (named-policy
-        "policies/tool-allowlist"
+      (error
+        "policies/tool-allowlist: rules must be a non-empty map — map each allowed tool name to its constraints"))
+    (let ((o (single-options "policies/tool-allowlist" opts [:on-deny])))
+      (named-policy "policies/tool-allowlist"
         {:tools {:default :deny
-                 :allow rules
-                 :on-deny (get o :on-deny :tool-error)}})))
+          :allow rules
+          :on-deny (get o :on-deny :tool-error)}})))
+
+  (define (policies/file-read-rule paths)
+    "Build a semantic file-read rule for a subject allowlist."
+    (require-constraint "policies/file-read-rule" "paths" paths)
+    {:kind :file-read :paths paths})
+
+  (define (policies/file-write-rule paths)
+    "Build a semantic file-write rule for a subject allowlist."
+    (require-constraint "policies/file-write-rule" "paths" paths)
+    {:kind :file-write :paths paths})
+
+  (define (policies/file-delete-rule paths)
+    "Build a semantic file-delete rule for a subject allowlist."
+    (require-constraint "policies/file-delete-rule" "paths" paths)
+    {:kind :file-delete :paths paths})
+
+  (define (policies/network-rule domains . opts)
+    "Build a semantic network-request rule. Options: :methods is a list or vector of HTTP methods."
+    (require-constraint "policies/network-rule" "domains" domains)
+    (let* ((o (single-options "policies/network-rule" opts [:methods]))
+           (methods (get o :methods []))
+           (rule {:kind :network-request :domains domains}))
+      (require-optional-sequence "policies/network-rule" "methods" methods)
+      (when (and (contains? o :methods) (empty? methods))
+        (error "policies/network-rule: :methods must not be empty when provided"))
+      (if (empty? methods) rule (assoc rule :methods methods))))
+
+  (define (policies/command-rule commands)
+    "Build a semantic command rule. Commands are exact strings, not shell patterns."
+    (require-constraint "policies/command-rule" "commands" commands)
+    {:kind :command :commands commands})
+
+  (define (policies/external-action-rule actions)
+    "Build a semantic external-action rule for exact declared action names."
+    (when (not (non-empty-sequence? actions))
+      (error
+        "policies/external-action-rule: actions must be a non-empty list or vector"))
+    {:kind :external-action :actions actions})
+
+  (define (policies/subject-allowlist rules . opts)
+    "Allow only declared semantic subjects matching rules. Options: :deny adds rules that take precedence."
+    (when (not (non-empty-sequence? rules))
+      (error
+        "policies/subject-allowlist: rules must be a non-empty list or vector"))
+    (let* ((o (single-options "policies/subject-allowlist" opts [:deny]))
+           (deny (get o :deny [])))
+      (require-optional-sequence "policies/subject-allowlist" "deny" deny)
+      (named-policy "policies/subject-allowlist"
+        {:subjects {:default :deny :allow rules :deny deny}})))
+
+  (define (policies/input-controls detectors . opts)
+    "Apply deterministic input detectors. Options: :actions maps detector names to :audit, :redact, or :block. Undeclared actions default to :block."
+    (when (not (non-empty-sequence? detectors))
+      (error
+        "policies/input-controls: detectors must be a non-empty list or vector"))
+    (let* ((o (single-options "policies/input-controls" opts [:actions]))
+           (actions (get o :actions {})))
+      (when (not (map? actions))
+        (error "policies/input-controls: :actions must be a map"))
+      (named-policy "policies/input-controls"
+        {:input {:detect detectors :actions actions}})))
+
+  (define (policies/evidence-requirements requirements)
+    "Require workflow metadata and/or event kinds. Use {:metadata [...] :events [...]}."
+    (when (or (not (map? requirements)) (empty? requirements))
+      (error
+        "policies/evidence-requirements: requirements must be a non-empty map"))
+    (let ((unknown
+            (filter (fn (key) (not (member key [:metadata :events])))
+              (keys requirements))))
+      (when (not (null? unknown))
+        (error
+          (format "policies/evidence-requirements: unknown key ~a"
+            (first unknown)))))
+    (let* ((metadata (get requirements :metadata []))
+           (events (get requirements :events []))
+           (rules {}))
+      (require-optional-sequence "policies/evidence-requirements"
+        "metadata"
+        metadata)
+      (require-optional-sequence "policies/evidence-requirements"
+        "events"
+        events)
+      (when (and (empty? metadata) (empty? events))
+        (error
+          "policies/evidence-requirements: provide at least one metadata key or event"))
+      (when (not (empty? metadata))
+        (set! rules (assoc rules :metadata {:require metadata})))
+      (when (not (empty? events))
+        (set! rules (assoc rules :completion {:require-events events})))
+      (named-policy "policies/evidence-requirements" rules)))
 
   (define (policies/read-only-repository paths)
     "Allow declared file-read subjects only within paths, and deny writes, deletes, commands, network requests, and external actions."
     (when (not (non-empty-sequence? paths))
-      (error "policies/read-only-repository: paths must be a non-empty list or vector — use workspace-relative glob strings"))
-    (named-policy
-      "policies/read-only-repository"
-      {:subjects
-       {:default :deny
+      (error
+        "policies/read-only-repository: paths must be a non-empty list or vector — use workspace-relative glob strings"))
+    (named-policy "policies/read-only-repository"
+      {:subjects {:default :deny
         :allow [{:kind :file-read :paths paths}]
         :deny [{:kind :file-write}
-               {:kind :file-delete}
-               {:kind :command}
-               {:kind :network-request}
-               {:kind :external-action}]}}))
+         {:kind :file-delete}
+         {:kind :command}
+         {:kind :network-request}
+         {:kind :external-action}]}}))
+
+  (define (policies/safe-code-agent options)
+    "Build a strict coding-agent profile. Required: :models and :read. Optional: :write, :commands, :domains, and :network-methods."
+    (when (not (map? options))
+      (error "policies/safe-code-agent: options must be a map"))
+    (let ((unknown
+            (filter
+              (fn (key)
+                (not
+                  (member key
+                    [:models :read :write :commands :domains :network-methods])))
+              (keys options))))
+      (when (not (null? unknown))
+        (error
+          (format "policies/safe-code-agent: unknown option ~a" (first unknown)))))
+    (let* ((models (get options :models []))
+           (read-paths (get options :read []))
+           (write-paths (get options :write []))
+           (commands (get options :commands []))
+           (domains (get options :domains []))
+           (methods (get options :network-methods ["GET"]))
+           (rules []))
+      (when (not (non-empty-sequence? models))
+        (error
+          "policies/safe-code-agent: :models must be a non-empty list or vector"))
+      (when (not (non-empty-sequence? read-paths))
+        (error
+          "policies/safe-code-agent: :read must be a non-empty list or vector"))
+      (require-optional-sequence "policies/safe-code-agent" "write" write-paths)
+      (require-optional-sequence "policies/safe-code-agent" "commands" commands)
+      (require-optional-sequence "policies/safe-code-agent" "domains" domains)
+      (require-optional-sequence "policies/safe-code-agent"
+        "network-methods"
+        methods)
+      (when (and (contains? options :network-methods) (empty? methods))
+        (error
+          "policies/safe-code-agent: :network-methods must not be empty when provided"))
+      (when (and (contains? options :network-methods) (empty? domains))
+        (error
+          "policies/safe-code-agent: :network-methods requires non-empty :domains"))
+      (set! rules (append rules (list (policies/file-read-rule read-paths))))
+      (when (not (empty? write-paths))
+        (set! rules
+          (append rules (list (policies/file-write-rule write-paths)))))
+      (when (not (empty? commands))
+        (set! rules (append rules (list (policies/command-rule commands)))))
+      (when (not (empty? domains))
+        (set! rules
+          (append rules
+            (list
+              (policies/network-rule {:allow domains :schemes ["https"]}
+                {:methods methods})))))
+      (named-policy "policies/safe-code-agent"
+        {:models {:default :deny :allow models :on-deny :fail}
+         :tools {:default :allow :on-deny :tool-error}
+         :subjects {:default :deny :allow rules}
+         :input {:detect [:secret :payment-card :email :phone :ipv4]
+          :actions {:secret :block
+           :payment-card :block
+           :email :redact
+           :phone :redact
+           :ipv4 :redact}}})))
+
+  (define (policies/customer-support-safe options)
+    "Build a draft-only support profile. :read-actions lists exact external-action names for non-mutating CRM or ticket reads."
+    (when (not (map? options))
+      (error "policies/customer-support-safe: options must be a map"))
+    (let ((unknown
+            (filter (fn (key) (not (member key [:read-actions])))
+              (keys options))))
+      (when (not (null? unknown))
+        (error
+          (format "policies/customer-support-safe: unknown option ~a"
+            (first unknown)))))
+    (let ((read-actions (get options :read-actions [])))
+      (when (not (non-empty-sequence? read-actions))
+        (error
+          "policies/customer-support-safe: :read-actions must be a non-empty list or vector"))
+      (named-policy "policies/customer-support-safe"
+        {:metadata {:require [:owner :intended-purpose]}
+         :tools {:default :allow :on-deny :tool-error}
+         :subjects {:default :deny
+          :allow [{:kind :external-action :actions read-actions}]}
+         :input {:detect [:secret :payment-card :email :phone :ipv4]
+          :actions {:secret :block
+           :payment-card :block
+           :email :redact
+           :phone :redact
+           :ipv4 :redact}}
+         :output {:schema {:draft {:type :string}
+           :sources {:type :list}
+           :limitations {:type :string}}
+          :require [:draft :sources :limitations]}})))
 
   (define (policies/output-contract contract)
     "Require an output contract map using :schema, :require, :max-length, :forbid, :detect, :actions, and/or :action."
     (when (or (not (map? contract)) (empty? contract))
-      (error "policies/output-contract: contract must be a non-empty map — provide at least one output constraint"))
+      (error
+        "policies/output-contract: contract must be a non-empty map — provide at least one output constraint"))
     (named-policy "policies/output-contract" {:output contract}))
 
   (define policies/no-tools
-    (named-policy
-      "policies/no-tools"
+    (named-policy "policies/no-tools"
       {:tools {:default :deny :on-deny :fail}}))
 
+  ;; Deny-only subject layers use :default :allow so they compose with a separate
+  ;; strict subject allowlist without denying unrelated subject kinds.
+  (define policies/no-file-write-tools
+    (named-policy "policies/no-file-write-tools"
+      {:subjects {:default :allow
+        :deny [{:kind :file-write} {:kind :file-delete}]}}))
+
+  (define policies/no-network-tools
+    (named-policy "policies/no-network-tools"
+      {:subjects {:default :allow :deny [{:kind :network-request}]}}))
+
+  (define policies/no-command-tools
+    (named-policy "policies/no-command-tools"
+      {:subjects {:default :allow :deny [{:kind :command}]}}))
+
+  (define policies/no-external-action-tools
+    (named-policy "policies/no-external-action-tools"
+      {:subjects {:default :allow :deny [{:kind :external-action}]}}))
+
   (define policies/no-sensitive-data-to-models
-    (named-policy
-      "policies/no-sensitive-data-to-models"
-      {:input
-       {:detect [:secret :payment-card :email :phone :ipv4]
+    (named-policy "policies/no-sensitive-data-to-models"
+      {:input {:detect [:secret :payment-card :email :phone :ipv4]
         :actions {:secret :block
-                  :payment-card :block
-                  :email :redact
-                  :phone :redact
-                  :ipv4 :redact}}}))
+         :payment-card :block
+         :email :redact
+         :phone :redact
+         :ipv4 :redact}}}))
 
   (define policies/public-content
-    (named-policy
-      "policies/public-content"
-      {:input
-       {:detect [:secret :payment-card :email :phone :ipv4]}
-       :output
-       {:detect [:secret :payment-card :email :phone :ipv4]}}))
+    (named-policy "policies/public-content"
+      {:input {:detect [:secret :payment-card :email :phone :ipv4]}
+       :output {:detect [:secret :payment-card :email :phone :ipv4]}}))
+
+  (define policies/reviewable-output
+    (named-policy "policies/reviewable-output"
+      {:output {:schema {:answer {:type :string}
+         :sources {:type :list}
+         :limitations {:type :string}
+         :confidence {:type :number :optional #t}}
+        :require [:answer :sources :limitations]}}))
+
+  (define policies/certainty-audit
+    (named-policy "policies/certainty-audit"
+      {:output {:action :audit
+        :forbid [{:id :absolute-guarantee
+          :regex "(?i)\\b(guaranteed|zero[- ]risk|100%[[:space:]]+(safe|effective|accurate))\\b"}
+         {:id :exclusive-certainty
+          :regex "(?i)\\b(the only correct (answer|solution)|cannot possibly fail)\\b"}
+         {:id :unnamed-consensus
+          :regex "(?i)\\b(experts agree|everyone knows|studies (show|prove))\\b"}]}}))
+
+  (define policies/no-placeholder-output
+    (named-policy "policies/no-placeholder-output"
+      {:output {:forbid [{:id :unfinished-placeholder
+          :regex "(?i)\\b(TODO|TBD|FIXME)\\b|\\[(INSERT|REPLACE)[^]]*\\]|\\{\\{[^{}]+\\}\\}"}]}}))
+
+  (define policies/human-reviewed-run
+    (named-policy "policies/human-reviewed-run"
+      {:completion {:require-events [:approval.applied]}}))
+
+  (define policies/change-controlled
+    (named-policy "policies/change-controlled"
+      {:metadata {:require [:owner :change-id :environment]}
+       :completion {:require-events [:approval.applied]}}))
 
   (define policies/public-sector-rag
-    (named-policy
-      "policies/public-sector-rag"
+    (named-policy "policies/public-sector-rag"
       {:metadata {:require [:owner :data-classification :source]}
-       :input
-       {:detect [:secret :payment-card :email :phone :ipv4]
+       :input {:detect [:secret :payment-card :email :phone :ipv4]
         :actions {:secret :block
-                  :payment-card :block
-                  :email :redact
-                  :phone :redact
-                  :ipv4 :redact}}
-       :output
-       {:detect [:secret :payment-card :email :phone]
+         :payment-card :block
+         :email :redact
+         :phone :redact
+         :ipv4 :redact}}
+       :output {:detect [:secret :payment-card :email :phone]
         :schema {:answer {:type :string}
-                 :sources {:type :list}}
+         :sources {:type :list}}
         :require [:answer :sources]}
        :completion {:require-events [:checkpoint]}}))
 
   (define policies/ai-act-docs-lite
-    (named-policy
-      "policies/ai-act-docs-lite"
+    (named-policy "policies/ai-act-docs-lite"
       {:metadata {:require [:owner :risk-tier :intended-purpose]}
-       :output
-       {:schema {:decision {:type :string}
-                 :rationale {:type :string}
-                 :sources {:type :list}}
+       :output {:schema {:decision {:type :string}
+         :rationale {:type :string}
+         :sources {:type :list}}
         :require [:decision :rationale :sources]}
-       :completion {:require-events [:checkpoint]}})))
+       :completion {:require-events [:checkpoint]}}))
+
+  (define policies/ai-act-human-oversight
+    (named-policy "policies/ai-act-human-oversight"
+      {:metadata {:require [:owner
+         :risk-tier
+         :intended-purpose
+         :not-for
+         :affected-persons
+         :users
+         :models
+         :human-oversight]}
+       :output {:schema {:decision {:type :string}
+         :rationale {:type :string}
+         :sources {:type :list}
+         :limitations {:type :string}}
+        :require [:decision :rationale :sources :limitations]}
+       :completion {:require-events [:checkpoint :approval.applied]}}))
+
+  (define policies/employment-assist
+    (named-policy "policies/employment-assist"
+      {:metadata {:require [:owner
+         :intended-purpose
+         :not-for
+         :affected-persons
+         :human-oversight]}
+       :tools {:default :deny :on-deny :fail}
+       :input {:detect [:secret :payment-card :email :phone :ipv4]
+        :actions {:secret :block
+         :payment-card :block
+         :email :redact
+         :phone :redact
+         :ipv4 :redact}}
+       :output {:schema {:summary {:type :string}
+         :evidence {:type :list}
+         :limitations {:type :string}
+         :review-notice {:type :string}}
+        :require [:summary :evidence :limitations :review-notice]}
+       :completion {:require-events [:approval.applied]}})))

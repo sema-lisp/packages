@@ -1,6 +1,6 @@
 [package]
 name = "sema-policies"
-version = "0.1.0"
+version = "0.2.0"
 description = "Reusable least-privilege, content-safety, output, and workflow-evidence policies"
 entrypoint = "package.sema"
 license = "MIT"

@@ -7,46 +7,143 @@
   (let ((models (policies/model-allowlist ["openai/gpt-5"]))
         (tools (policies/tool-allowlist {"read-file" {:paths ["src/**"]}}))
         (repository (policies/read-only-repository ["src/**" "Cargo.toml"]))
-        (contract (policies/output-contract
-                    {:schema {:answer {:type :string}}
-                     :require [:answer]})))
+        (contract
+          (policies/output-contract
+            {:schema {:answer {:type :string}}
+             :require [:answer]})))
     (test/assert-equal :deny (get (get models :models) :default))
     (test/assert-equal :tool-error (get (get tools :tools) :on-deny))
     (test/assert-equal :file-read
       (get (first (get (get repository :subjects) :allow)) :kind))
     (test/assert-equal [:answer] (get (get contract :output) :require))))
 
-(define (constructors-reject-empty-input)
+(define (constructors-reject_empty_or_extra_input)
   (test/assert-throws (fn () (policies/model-allowlist [])))
   (test/assert-throws (fn () (policies/tool-allowlist {})))
   (test/assert-throws (fn () (policies/read-only-repository [])))
-  (test/assert-throws (fn () (policies/output-contract {}))))
+  (test/assert-throws (fn () (policies/output-contract {})))
+  (test/assert-throws (fn () (policies/model-allowlist ["openai/gpt-5"] {} {})))
+  (test/assert-throws
+    (fn () (policies/tool-allowlist {"read" {}} {:unknown #t})))
+  (test/assert-throws
+    (fn () (policies/network-rule ["api.example.com"] {:methods []})))
+  (test/assert-throws
+    (fn ()
+      (policies/safe-code-agent
+        {:models ["openai/gpt-5"]
+         :read ["src/**"]
+         :network-methods ["POST"]}))))
+
+(define (semantic-rule-builders-compose)
+  (let* ((read (policies/file-read-rule ["src/**"]))
+         (write
+           (policies/file-write-rule
+             {:allow ["src/**"]
+              :deny ["src/generated/**"]}))
+         (delete (policies/file-delete-rule ["tmp/**"]))
+         (network
+           (policies/network-rule ["api.example.com"]
+             {:methods ["GET"]}))
+         (command (policies/command-rule ["cargo test"]))
+         (external (policies/external-action-rule ["ticket-read"]))
+         (policy
+           (policies/subject-allowlist
+             [read write delete network command external]
+             {:deny [{:kind :file-delete :paths ["src/**"]}]})))
+    (test/assert-equal :network-request (get network :kind))
+    (test/assert-equal ["GET"] (get network :methods))
+    (test/assert-equal :deny (get (get policy :subjects) :default))
+    (test/assert-equal 6 (length (get (get policy :subjects) :allow)))
+    (test/assert-equal :file-delete
+      (get (first (get (get policy :subjects) :deny)) :kind))))
+
+(define (configurable-input-and-evidence-controls)
+  (let ((input
+          (policies/input-controls [:secret :email]
+            {:actions {:secret :block :email :redact}}))
+        (evidence
+          (policies/evidence-requirements
+            {:metadata [:owner] :events [:approval.applied]})))
+    (test/assert-equal :redact
+      (get (get (get input :input) :actions) :email))
+    (test/assert-equal [:owner]
+      (get (get evidence :metadata) :require))
+    (test/assert-equal [:approval.applied]
+      (get (get evidence :completion) :require-events))))
+
+(define (safe-code-and-support-profiles-are-strict)
+  (let* ((safe
+           (policies/safe-code-agent
+             {:models ["openai/gpt-5"]
+              :read ["src/**" "Cargo.toml"]
+              :write ["src/**" "tests/**"]
+              :commands ["cargo test" "git diff"]
+              :domains ["docs.rs"]}))
+         (support
+           (policies/customer-support-safe
+             {:read-actions ["crm-read" "ticket-read"]})))
+    (test/assert-equal "policies/safe-code-agent" (get safe :__policy-name))
+    (test/assert-equal :deny (get (get safe :subjects) :default))
+    (test/assert-equal 4 (length (get (get safe :subjects) :allow)))
+    (let ((network
+            (first
+              (filter (fn (rule) (= :network-request (get rule :kind)))
+                (get (get safe :subjects) :allow)))))
+      (test/assert-equal ["https"]
+        (get (get network :domains) :schemes)))
+    (test/assert-equal :deny (get (get support :subjects) :default))
+    (test/assert-equal ["crm-read" "ticket-read"]
+      (get (first (get (get support :subjects) :allow)) :actions))))
+
+(define (deny-only-profiles-compose-with-default-allow)
+  (for-each
+    (fn (policy)
+      (test/assert-equal :allow (get (get policy :subjects) :default))
+      (test/assert-true (not (empty? (get (get policy :subjects) :deny)))))
+    [policies/no-file-write-tools
+     policies/no-network-tools
+     policies/no-command-tools
+     policies/no-external-action-tools]))
 
 (define (fixed-profiles-carry-stable-names)
-  (test/assert-equal "policies/no-tools"
-    (get policies/no-tools :__policy-name))
-  (test/assert-equal "policies/no-sensitive-data-to-models"
-    (get policies/no-sensitive-data-to-models :__policy-name))
-  (test/assert-equal "policies/public-content"
-    (get policies/public-content :__policy-name))
-  (test/assert-equal "policies/public-sector-rag"
-    (get policies/public-sector-rag :__policy-name))
-  (test/assert-equal "policies/ai-act-docs-lite"
-    (get policies/ai-act-docs-lite :__policy-name)))
+  (for-each
+    (fn (entry)
+      (test/assert-equal (first entry) (get (nth entry 1) :__policy-name)))
+    [["policies/no-tools" policies/no-tools]
+     ["policies/no-sensitive-data-to-models"
+      policies/no-sensitive-data-to-models]
+     ["policies/public-content" policies/public-content]
+     ["policies/reviewable-output" policies/reviewable-output]
+     ["policies/certainty-audit" policies/certainty-audit]
+     ["policies/no-placeholder-output" policies/no-placeholder-output]
+     ["policies/human-reviewed-run" policies/human-reviewed-run]
+     ["policies/change-controlled" policies/change-controlled]
+     ["policies/public-sector-rag" policies/public-sector-rag]
+     ["policies/ai-act-docs-lite" policies/ai-act-docs-lite]
+     ["policies/ai-act-human-oversight" policies/ai-act-human-oversight]
+     ["policies/employment-assist" policies/employment-assist]]))
 
-(define (fixed-profiles-compile-in-workflows)
-  (let ((no-tools
-          (defworkflow package-no-tools "compile no-tools"
-            {:policy policies/no-tools}
+(define (non-approval-profiles-compile-in-workflows)
+  (let ((safe
+          (defworkflow package-safe-code
+            "compile safe-code-agent"
+            {:policy (policies/safe-code-agent
+               {:models ["openai/gpt-5"]
+                :read ["src/**"]
+                :commands ["cargo test"]})}
             (phase "Check")
             {:status :success}))
-        (public
-          (defworkflow package-public-content "compile public-content"
-            {:policy policies/public-content}
+        (support
+          (defworkflow package-support
+            "compile customer-support-safe"
+            {:policy (policies/customer-support-safe {:read-actions ["ticket-read"]})
+             :owner "support-team"
+             :intended-purpose "Draft replies for review"}
             (phase "Check")
             {:status :success}))
         (rag
-          (defworkflow package-public-sector-rag "compile public-sector-rag"
+          (defworkflow package-public-sector-rag
+            "compile public-sector-rag"
             {:policy policies/public-sector-rag
              :owner "records-team"
              :data-classification "internal"
@@ -55,21 +152,82 @@
             (checkpoint :evidence #t)
             {:status :success}))
         (docs
-          (defworkflow package-ai-act-docs "compile ai-act-docs-lite"
+          (defworkflow package-ai-act-docs
+            "compile ai-act-docs-lite"
             {:policy policies/ai-act-docs-lite
              :owner "risk-team"
              :risk-tier "limited"
              :intended-purpose "package test"}
             (phase "Check")
             (checkpoint :evidence #t)
+            {:status :success}))
+        (output-controls
+          (defworkflow package-output-controls
+            "compile output controls"
+            {:policy [policies/reviewable-output
+              policies/certainty-audit
+              policies/no-placeholder-output]}
+            (phase "Check")
             {:status :success})))
-    (test/assert-equal :success (get no-tools :status))
-    (test/assert-equal :success (get public :status))
+    (test/assert-equal :success (get safe :status))
+    (test/assert-equal :success (get support :status))
     (test/assert-equal :success (get rag :status))
-    (test/assert-equal :success (get docs :status))))
+    (test/assert-equal :success (get docs :status))
+    (test/assert-equal :success (get output-controls :status))))
 
-(test/run!
-  constructors-build-strict-policies
-  constructors-reject-empty-input
+(define (approval-profiles-fail-closed-without-review)
+  (let ((reviewed
+          (defworkflow package-human-review
+            "require approval evidence"
+            {:policy policies/human-reviewed-run}
+            (phase "Review")
+            {:status :success}))
+        (controlled
+          (defworkflow package-change-control
+            "require approval and metadata"
+            {:policy policies/change-controlled
+             :owner "release-team"
+             :change-id "CHG-42"
+             :environment "production"}
+            (phase "Review")
+            {:status :success}))
+        (oversight
+          (defworkflow package-human-oversight
+            "require documented oversight"
+            {:policy policies/ai-act-human-oversight
+             :owner "risk-team"
+             :risk-tier "high"
+             :intended-purpose "Assist a human reviewer"
+             :not-for "Automated final decisions"
+             :affected-persons ["applicants"]
+             :users ["reviewers"]
+             :models ["openai/gpt-5"]
+             :human-oversight "Required before use"}
+            (phase "Review")
+            (checkpoint :evidence #t)
+            {:status :success}))
+        (employment
+          (defworkflow package-employment-assist
+            "require employment review"
+            {:policy policies/employment-assist
+             :owner "people-team"
+             :intended-purpose "Summarize job-relevant evidence"
+             :not-for "Ranking or rejection"
+             :affected-persons ["applicants"]
+             :human-oversight "A recruiter makes every decision"}
+            (phase "Review")
+            {:status :success})))
+    (test/assert-equal :failed (get reviewed :status))
+    (test/assert-equal :failed (get controlled :status))
+    (test/assert-equal :failed (get oversight :status))
+    (test/assert-equal :failed (get employment :status))))
+
+(test/run! constructors-build-strict-policies
+  constructors-reject_empty_or_extra_input
+  semantic-rule-builders-compose
+  configurable-input-and-evidence-controls
+  safe-code-and-support-profiles-are-strict
+  deny-only-profiles-compose-with-default-allow
   fixed-profiles-carry-stable-names
-  fixed-profiles-compile-in-workflows)
+  non-approval-profiles-compile-in-workflows
+  approval-profiles-fail-closed-without-review)
