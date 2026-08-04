@@ -1,4 +1,16 @@
+<div align="center">
+
+<img src="https://sema-lang.com/logo.svg" alt="Sema" height="64">
+
 # Sema packages
+
+**First-party packages for [Sema](https://sema-lang.com)** — a Lisp with first-class LLM primitives.
+
+[![License](https://img.shields.io/badge/license-MIT-c8a855)](#license)
+[![Website](https://img.shields.io/badge/website-sema--lang.com-c8a855)](https://sema-lang.com)
+[![Registry](https://img.shields.io/badge/registry-pkg.sema--lang.com-c8a855)](https://pkg.sema-lang.com)
+
+</div>
 
 First-party packages for [Sema](https://github.com/sema-lisp/sema), published to
 the registry under the official `sema` account. This is a monorepo: each
