@@ -1,0 +1,1415 @@
+;; sema-browser — drive a real browser: navigate, click, fill, wait, screenshot, snapshot
+;;
+;; A Playwright-style layer over sema-cdp. Selectors auto-wait until the element
+;; is actionable, clicks and keystrokes are real input events (not JS .click()),
+;; and page/snapshot renders the accessibility tree as compact text with stable
+;; refs — built for agent loops as much as for tests.
+
+(module sema-browser
+  (export browser/launch
+          browser/connect
+          browser/close!
+          browser/page
+          browser/pages
+          browser/incognito-page
+          browser/new-context!
+          browser/context-page
+          browser/dispose-context!
+          browser/devices
+          browser/version
+          browser/with-page
+          page/goto
+          page/back
+          page/forward
+          page/reload
+          page/set-content
+          page/url
+          page/title
+          page/html
+          page/eval
+          page/text
+          page/texts
+          page/attr
+          page/count
+          page/exists?
+          page/click
+          page/dblclick
+          page/hover
+          page/focus
+          page/fill
+          page/type
+          page/press
+          page/select
+          page/check
+          page/uncheck
+          page/upload
+          page/wait-for
+          page/wait-for-function
+          page/scroll
+          page/drag
+          page/bounding-box
+          page/screenshot
+          page/pdf
+          page/add-init-script!
+          page/track-console!
+          page/console
+          page/clear-console!
+          page/downloads-to!
+          page/wait-for-download
+          page/set-viewport!
+          page/set-user-agent!
+          page/set-media!
+          page/set-offline!
+          page/set-geolocation!
+          page/set-timezone!
+          page/cookies
+          page/set-cookie!
+          page/clear-cookies!
+          page/on-dialog!
+          page/track-network!
+          page/requests
+          page/wait-for-response
+          page/websocket-frames
+          page/set-cpu-throttle!
+          page/start-js-coverage!
+          page/stop-js-coverage
+          page/clipboard-write!
+          page/clipboard-read
+          page/emulate-device!
+          page/start-screencast!
+          page/stop-screencast!
+          page/frames
+          page/frame
+          page/eval-in-frame
+          page/response-body
+          page/authenticate!
+          page/on-request!
+          page/block!
+          page/stop-intercept!
+          page/snapshot
+          page/click-ref
+          page/fill-ref
+          page/close!)
+
+  (import "sema-cdp")
+
+  (define default-timeout 30000)
+
+  ;; ---------------------------------------------------------------- browser
+
+  (define (browser/launch . opts-rest)
+    "Launch a browser and return it. Options map: :headless (default #t), :chrome, :args, :user-data-dir — see cdp/launch."
+    (if (null? opts-rest) (cdp/launch) (cdp/launch (first opts-rest))))
+
+  (define (browser/connect url)
+    "Attach to an already-running browser by its devtools address — see cdp/connect."
+    (cdp/connect url))
+
+  (define (browser/close! b)
+    "Close the browser and release its process."
+    (cdp/close! b))
+
+  (define (browser/page b)
+    "Open a new tab and return a page. The page doubles as a cdp session, so (cdp/send page ...) reaches the whole protocol."
+    (init-page (cdp/attach! b (cdp/new-target! b "about:blank"))))
+
+  ;; Enable the domains a page needs and hand it back. Also used when adopting
+  ;; already-open tabs, so it must be idempotent.
+  (define (init-page sess)
+    (cdp/send sess "Page.enable")
+    (cdp/send sess "DOM.enable")
+    (cdp/send sess "DOM.getDocument" {:depth 0})
+    sess)
+
+  (define (page/close! pg)
+    "Close the page's tab."
+    (cdp/send (:conn pg) "Target.closeTarget" {:targetId (:target-id pg)})
+    nil)
+
+  (define (browser/pages b)
+    "Attach to every already-open tab and return them as pages, in target order. Useful after browser/connect to drive an existing session."
+    (map (fn (t) (init-page (cdp/attach! b (:targetId t))))
+         (filter (fn (t) (= "page" (:type t))) (cdp/targets b))))
+
+  (define (browser/new-context! b)
+    "Create an isolated incognito browser context (own cookies and storage) and return its id. Open pages in it with browser/context-page."
+    (:browserContextId (cdp/send b "Target.createBrowserContext")))
+
+  (define (browser/context-page b context-id)
+    "Open a new page inside a browser context from browser/new-context!. Pages in the same context share cookies and storage."
+    (let ((tid (:targetId (cdp/send b "Target.createTarget"
+                                    {:url "about:blank" :browserContextId context-id}))))
+      (init-page (cdp/attach! b tid))))
+
+  (define (browser/dispose-context! b context-id)
+    "Dispose a browser context, closing its pages and discarding its state."
+    (cdp/send b "Target.disposeBrowserContext" {:browserContextId context-id})
+    nil)
+
+  (define (browser/incognito-page b)
+    "Open a page in a fresh incognito browser context — isolated cookies and storage, discarded when the browser closes."
+    (browser/context-page b (browser/new-context! b)))
+
+  (define (browser/version b)
+    "Return browser version info: :product, :userAgent, :protocolVersion, ..."
+    (cdp/version b))
+
+  (define (browser/with-page f-or-opts . f-rest)
+    "Launch a browser, open a page, call f with it, and always close the browser. (browser/with-page f) or (browser/with-page opts f). Returns f's result."
+    (let* ((opts (if (null? f-rest) {} f-or-opts))
+           (f    (if (null? f-rest) f-or-opts (first f-rest)))
+           (b    (browser/launch opts)))
+      (try (let ((result (f (browser/page b))))
+             (browser/close! b)
+             result)
+           (catch e
+             (browser/close! b)
+             (raise e)))))
+
+  ;; ---------------------------------------------------------------- selectors
+  ;;
+  ;; A selector is CSS by default; "text=..." matches the last element whose own
+  ;; text contains the string (case-insensitive); "xpath=..." is an XPath.
+  ;; find-js compiles a selector into a JS expression evaluating to the element
+  ;; (or null); the selector string is embedded via JSON so any quoting is safe.
+
+  ;; CSS and text= selectors pierce OPEN shadow roots: the query walks the
+  ;; document plus every reachable shadow root, in tree-walk order. Closed
+  ;; roots are unreachable by design; xpath= cannot pierce shadow DOM at all
+  ;; (it only sees the light DOM).
+  (define shadow-roots-src
+    (string/join
+      ["(scope => {"
+       "  const roots = [scope];"
+       "  const walk = (root) => {"
+       "   for (const el of root.querySelectorAll('*'))"
+       "    if (el.shadowRoot) { roots.push(el.shadowRoot); walk(el.shadowRoot); }"
+       "  };"
+       "  walk(scope);"
+       "  return roots;"
+       " })(document.body || document)"]
+      "\n"))
+
+  (define finder-src
+    (string/join
+      ["(sel => {"
+       (format " const roots = ~a;" shadow-roots-src)
+       " if (sel.startsWith('text=')) {"
+       "  const t = sel.slice(5).trim().toLowerCase();"
+       "  let best = null;"
+       "  for (const root of roots)"
+       "   for (const el of root.querySelectorAll('*')) {"
+       "    let own = '';"
+       "    for (const n of el.childNodes) if (n.nodeType === 3) own += n.textContent;"
+       "    if (own.trim().toLowerCase().includes(t)) best = el;"
+       "   }"
+       "  return best;"
+       " }"
+       " if (sel.startsWith('xpath='))"
+       "  return document.evaluate(sel.slice(6), document, null,"
+       "   XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;"
+       " for (const root of roots) {"
+       "  const el = root.querySelector(sel);"
+       "  if (el) return el;"
+       " }"
+       " return null;"
+       "})"]
+      "\n"))
+
+  (define (find-js sel)
+    (format "(~a)(~a)" finder-src (json/encode sel)))
+
+  ;; All matches, in tree-walk order across the document and open shadow roots.
+  (define finder-all-src
+    (string/join
+      ["(sel => {"
+       (format " const roots = ~a;" shadow-roots-src)
+       " if (sel.startsWith('text=')) {"
+       "  const t = sel.slice(5).trim().toLowerCase();"
+       "  const out = [];"
+       "  for (const root of roots)"
+       "   for (const el of root.querySelectorAll('*')) {"
+       "    let own = '';"
+       "    for (const n of el.childNodes) if (n.nodeType === 3) own += n.textContent;"
+       "    if (own.trim().toLowerCase().includes(t)) out.push(el);"
+       "   }"
+       "  return out;"
+       " }"
+       " if (sel.startsWith('xpath=')) {"
+       "  const r = document.evaluate(sel.slice(6), document, null,"
+       "   XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);"
+       "  const out = [];"
+       "  for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));"
+       "  return out;"
+       " }"
+       " return roots.flatMap(root => [...root.querySelectorAll(sel)]);"
+       "})"]
+      "\n"))
+
+  (define (find-all-js sel)
+    (format "(~a)(~a)" finder-all-src (json/encode sel)))
+
+  ;; A frame handle (from page/frame) is the page map plus :frame-id and
+  ;; :ctx-cell — a cached isolated-world execution context for that frame.
+  ;; The world dies when the frame navigates, so it is recreated on demand.
+  (define (frame-context pg)
+    (let ((cached (mutable-cell/get (:ctx-cell pg))))
+      (or cached
+          (let ((ctx (:executionContextId
+                       (cdp/send pg "Page.createIsolatedWorld"
+                                 {:frameId (:frame-id pg)}))))
+            (mutable-cell/set! (:ctx-cell pg) ctx)
+            ctx))))
+
+  (define (context-gone? e)
+    (or (string/contains? (:message e) "Cannot find context")
+        (string/contains? (:message e) "Execution context was destroyed")
+        (string/contains? (:message e) "uniqueContextId not found")
+        (string/contains? (:message e) "Inspected target navigated")))
+
+  (define (raw-eval-once pg js return-by-value)
+    (let* ((base   {:expression js :returnByValue return-by-value :awaitPromise #t})
+           (params (if (:frame-id pg) (assoc base :contextId (frame-context pg)) base))
+           (r      (cdp/send pg "Runtime.evaluate" params)))
+      (when (:exceptionDetails r)
+        (let ((d (:exceptionDetails r)))
+          (error (format "page/eval: page threw — ~a"
+                         (or (:description (:exception d)) (:text d))))))
+      (:result r)))
+
+  (define (raw-eval pg js return-by-value)
+    (if (:frame-id pg)
+      (try (raw-eval-once pg js return-by-value)
+           (catch e
+             (if (context-gone? e)
+               (begin (mutable-cell/set! (:ctx-cell pg) nil)
+                      (raw-eval-once pg js return-by-value))
+               (raise e))))
+      (raw-eval-once pg js return-by-value)))
+
+  (define (page/eval pg js)
+    "Evaluate a JS expression in the page (promises awaited) and return its value as data. Raises if the page throws."
+    (:value (raw-eval pg js #t)))
+
+  ;; Resolve a selector to a remote objectId, or nil if it matches nothing.
+  (define (resolve-object pg sel)
+    (:objectId (raw-eval pg (find-js sel) #f)))
+
+  ;; CDP keeps every returned objectId alive until released — free them after
+  ;; each action so long sessions don't accumulate remote objects.
+  (define (release-object! pg object-id)
+    (try (cdp/send pg "Runtime.releaseObject" {:objectId object-id})
+         (catch e nil))
+    nil)
+
+  ;; Run f with the element's objectId, always releasing it afterwards.
+  (define (with-object pg object-id f)
+    (try (let ((result (f object-id)))
+           (release-object! pg object-id)
+           result)
+         (catch e
+           (release-object! pg object-id)
+           (raise e))))
+
+  ;; Call a JS function with the element as `this`; returns the value.
+  (define (call-on pg object-id fn-src)
+    (let ((r (cdp/send pg "Runtime.callFunctionOn"
+                       {:objectId object-id :functionDeclaration fn-src :returnByValue #t})))
+      (when (:exceptionDetails r)
+        (error (format "sema-browser: in-page call threw — ~a"
+                       (or (:description (:exception (:exceptionDetails r)))
+                           (:text (:exceptionDetails r))))))
+      (:value (:result r))))
+
+  ;; ---------------------------------------------------------------- waiting
+
+  (define (state-of pg sel)
+    (page/eval pg
+      (format
+        "(el => { if (!el) return {exists:false, visible:false, enabled:false};
+           const s = getComputedStyle(el);
+           const visible = el.getClientRects().length > 0
+             && s.visibility !== 'hidden' && s.display !== 'none';
+           return {exists:true, visible, enabled: !el.disabled}; })(~a)"
+        (find-js sel))))
+
+  (define (state-ok? state want)
+    (cond ((= want :attached) (:exists state))
+          ((= want :visible)  (:visible state))
+          ((= want :hidden)   (not (:visible state)))
+          ((= want :detached) (not (:exists state)))
+          ((= want :actionable) (and (:visible state) (:enabled state)))
+          (else (error (format "page/wait-for: unknown state ~a — use :attached, :visible, :hidden, or :detached" want)))))
+
+  (define (wait-state pg sel want timeout)
+    (let ((deadline (+ (time-ms) timeout)))
+      (let loop ()
+        (if (state-ok? (state-of pg sel) want)
+          nil
+          (if (> (time-ms) deadline)
+            (error (format "sema-browser: timed out after ~ams waiting for ~a to be ~a"
+                           timeout sel want))
+            (begin (sleep 100) (loop)))))))
+
+  (define (page/wait-for pg sel . opts-rest)
+    "Wait until the element matching sel reaches a state. Options: :state (:visible default, :attached, :hidden, :detached), :timeout ms (default 30000)."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (wait-state pg sel (get opts :state :visible) (get opts :timeout default-timeout))))
+
+  (define (page/wait-for-function pg js . opts-rest)
+    "Poll a JS expression until it is truthy and return its value. Options: :timeout ms (default 30000), :interval ms (default 100)."
+    (let* ((opts     (if (null? opts-rest) {} (first opts-rest)))
+           (deadline (+ (time-ms) (opt-timeout opts)))
+           (interval (get opts :interval 100)))
+      (let loop ()
+        (let ((v (page/eval pg js)))
+          (cond (v v)
+                ((> (time-ms) deadline)
+                 (error (format "page/wait-for-function: timed out after ~ams — ~a"
+                                (opt-timeout opts) js)))
+                (else (sleep interval) (loop)))))))
+
+  ;; Wait until actionable, then resolve the element. The element can vanish
+  ;; between the check and the resolve; treat that as the same timeout error.
+  (define (actionable-object pg sel timeout)
+    (wait-state pg sel :actionable timeout)
+    (let ((oid (resolve-object pg sel)))
+      (if (nil? oid)
+        (error (format "sema-browser: element ~a disappeared before the action" sel))
+        oid)))
+
+  (define (opt-timeout opts) (get opts :timeout default-timeout))
+
+  ;; ---------------------------------------------------------------- reading
+
+  (define (page/url pg)
+    "Return the page's current URL."
+    (page/eval pg "location.href"))
+
+  (define (page/title pg)
+    "Return the page's document title."
+    (page/eval pg "document.title"))
+
+  (define (page/html pg)
+    "Return the page's full HTML (document.documentElement.outerHTML)."
+    (page/eval pg "document.documentElement.outerHTML"))
+
+  (define (page/text pg sel . opts-rest)
+    "Return the innerText of the element matching sel, auto-waiting for it to be attached. Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (wait-state pg sel :attached (opt-timeout opts))
+      (page/eval pg (format "(el => el ? el.innerText : null)(~a)" (find-js sel)))))
+
+  (define (page/texts pg sel)
+    "Return the innerText of every element matching sel, in document order. Empty list when nothing matches — does not wait."
+    (page/eval pg (format "(~a).map(el => el.innerText)" (find-all-js sel))))
+
+  (define (page/count pg sel)
+    "Return how many elements match sel right now — does not wait."
+    (page/eval pg (format "(~a).length" (find-all-js sel))))
+
+  (define (page/exists? pg sel)
+    "Return whether any element matches sel right now — does not wait."
+    (> (page/count pg sel) 0))
+
+  (define (page/attr pg sel name . opts-rest)
+    "Return an attribute value of the element matching sel (nil if absent), auto-waiting for the element. Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (wait-state pg sel :attached (opt-timeout opts))
+      (page/eval pg (format "(el => el ? el.getAttribute(~a) : null)(~a)"
+                            (json/encode name) (find-js sel)))))
+
+  ;; ---------------------------------------------------------------- actions
+
+  ;; CDP modifier bitfield: Alt=1, Ctrl=2, Meta=4, Shift=8.
+  (define modifier-bits
+    {"Alt" 1 "Control" 2 "Ctrl" 2 "Meta" 4 "Cmd" 4 "Command" 4 "Shift" 8})
+
+  (define (modifiers-mask mods)
+    (foldl (fn (acc m)
+             (+ acc (or (get modifier-bits m)
+                        (error (format "sema-browser: unknown modifier ~a — use ~a"
+                                       m (string/join (keys modifier-bits) ", "))))))
+           0
+           mods))
+
+  ;; Scroll the element into view and return its center in MAIN-viewport
+  ;; coordinates. DOM.getContentQuads reports quads in the top frame's space,
+  ;; which makes clicks inside iframes land correctly; the JS bounding-rect
+  ;; fallback covers elements the quads API rejects (e.g. some inline cases).
+  (define (element-center pg oid)
+    (call-on pg oid
+      "function(){ this.scrollIntoView({block:'center', inline:'center'}); }")
+    (let ((quads (try (:quads (cdp/send pg "DOM.getContentQuads" {:objectId oid}))
+                      (catch e (list)))))
+      (if (null? quads)
+        (call-on pg oid
+          "function(){ const r = this.getBoundingClientRect();
+             return {x: r.x + r.width/2, y: r.y + r.height/2}; }")
+        (let ((q (first quads)))
+          ;; q = [x1 y1 x2 y2 x3 y3 x4 y4] — average the four corners.
+          {:x (/ (+ (nth q 0) (nth q 2) (nth q 4) (nth q 6)) 4.0)
+           :y (/ (+ (nth q 1) (nth q 3) (nth q 5) (nth q 7)) 4.0)}))))
+
+  (define (mouse-event pg type p opts)
+    (let ((button (get opts :button :left)))
+      (cdp/send pg "Input.dispatchMouseEvent"
+                {:type type :x (:x p) :y (:y p)
+                 :button (if (keyword? button) (keyword/to-string button) button)
+                 :clickCount (get opts :click-count 1)
+                 :modifiers (modifiers-mask (get opts :modifiers (list)))})))
+
+  ;; A double click is two press/release pairs, the second with clickCount 2.
+  (define (click-object pg oid opts)
+    (let ((p (element-center pg oid)))
+      (cdp/send pg "Input.dispatchMouseEvent" {:type "mouseMoved" :x (:x p) :y (:y p)})
+      (let loop ((n 1))
+        (when (<= n (get opts :click-count 1))
+          (mouse-event pg "mousePressed" p (assoc opts :click-count n))
+          (mouse-event pg "mouseReleased" p (assoc opts :click-count n))
+          (loop (+ n 1))))
+      nil))
+
+  (define (page/click pg sel . opts-rest)
+    "Click the element matching sel with a real mouse event, auto-waiting until it is visible and enabled. Options: :timeout ms, :button (:left default, :right, :middle), :click-count, :modifiers ([\"Shift\" \"Meta\" ...])."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid) (click-object pg oid opts)))))
+
+  (define (page/dblclick pg sel . opts-rest)
+    "Double-click the element matching sel. Options as page/click."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid) (click-object pg oid (assoc opts :click-count 2))))))
+
+  (define (page/hover pg sel . opts-rest)
+    "Move the mouse over the element matching sel (fires mouseover/mouseenter). Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid)
+          (let ((p (element-center pg oid)))
+            (cdp/send pg "Input.dispatchMouseEvent"
+                      {:type "mouseMoved" :x (:x p) :y (:y p)})
+            nil)))))
+
+  (define (page/focus pg sel . opts-rest)
+    "Focus the element matching sel. Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid) (call-on pg oid "function(){ this.focus(); }")))))
+
+  (define (fill-object pg oid text)
+    (if (= text "")
+      (call-on pg oid
+        "function(){ this.focus();
+           if ('value' in this) { this.value = '';
+             this.dispatchEvent(new Event('input', {bubbles:true}));
+             this.dispatchEvent(new Event('change', {bubbles:true})); }
+           else this.textContent = ''; }")
+      (begin
+        (call-on pg oid
+          "function(){ this.focus();
+             if (this.select) this.select();
+             else if (this.isContentEditable) {
+               const r = document.createRange(); r.selectNodeContents(this);
+               const s = getSelection(); s.removeAllRanges(); s.addRange(r); } }")
+        (cdp/send pg "Input.insertText" {:text text})))
+    nil)
+
+  (define (page/fill pg sel text . opts-rest)
+    "Focus the element matching sel and replace its contents with text (real text-input events). Works on inputs, textareas, and contenteditable. Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid) (fill-object pg oid text)))))
+
+  ;; keyCode is carried as windowsVirtualKeyCode/nativeVirtualKeyCode — those
+  ;; are the CDP parameter names; DOM event.keyCode is derived from them.
+  (define named-keys
+    (foldl (fn (m i)
+             (let ((name (format "F~a" i)))
+               (assoc m name {:key name :code name :vk (+ 111 i)})))
+           {"Enter"      {:key "Enter" :code "Enter" :vk 13 :text "\r"}
+            "Tab"        {:key "Tab" :code "Tab" :vk 9}
+            "Escape"     {:key "Escape" :code "Escape" :vk 27}
+            "Backspace"  {:key "Backspace" :code "Backspace" :vk 8}
+            "Delete"     {:key "Delete" :code "Delete" :vk 46}
+            "Insert"     {:key "Insert" :code "Insert" :vk 45}
+            "Home"       {:key "Home" :code "Home" :vk 36}
+            "End"        {:key "End" :code "End" :vk 35}
+            "PageUp"     {:key "PageUp" :code "PageUp" :vk 33}
+            "PageDown"   {:key "PageDown" :code "PageDown" :vk 34}
+            "Space"      {:key " " :code "Space" :vk 32 :text " "}
+            "ArrowLeft"  {:key "ArrowLeft" :code "ArrowLeft" :vk 37}
+            "ArrowRight" {:key "ArrowRight" :code "ArrowRight" :vk 39}
+            "ArrowUp"    {:key "ArrowUp" :code "ArrowUp" :vk 38}
+            "ArrowDown"  {:key "ArrowDown" :code "ArrowDown" :vk 40}}
+           (range 1 13)))
+
+  (define (key-spec key)
+    (let ((spec (or (get named-keys key)
+                    (if (= (string-length key) 1)
+                      ;; Letters and digits get their US-layout virtual key code
+                      ;; (the uppercase char code) so pages reading event.keyCode work.
+                      (let ((up (string/upper key)))
+                        (if (regex/match "^[A-Z0-9]$" up)
+                          {:key key :text key :vk (char->integer (first (string->list up)))}
+                          {:key key :text key}))
+                      (error (format "page/press: unknown key ~a — use a single character or one of: ~a"
+                                     key (string/join (keys named-keys) ", ")))))))
+      ;; Only windowsVirtualKeyCode — event.keyCode derives from it. Never send
+      ;; nativeVirtualKeyCode: on macOS Chrome reads it as a Mac hardware
+      ;; keycode (65 = numpad-decimal, not "A"), and with modifiers set and no
+      ;; text it triggers an infinite synthetic autorepeat in headless.
+      (let ((base (dissoc spec :vk)))
+        (if (:vk spec)
+          (assoc base :windowsVirtualKeyCode (:vk spec))
+          base))))
+
+  ;; "Control+a" / "Meta+Shift+r" — leading parts are modifiers, last is the key.
+  ;; With Control or Meta held, the key produces no text (matching real keyboards).
+  (define (dispatch-key pg chord)
+    (let* ((parts (if (= (string-length chord) 1)
+                    (list chord)                       ; a literal "+" is a key, not a chord
+                    (string/split chord "+")))
+           (mods  (if (> (count parts) 1) (take (- (count parts) 1) parts) (list)))
+           (spec  (key-spec (last parts)))
+           (mask  (modifiers-mask mods))
+           (down  (assoc spec :type "keyDown" :modifiers mask))
+           (down  (if (> (bit/and mask 6) 0) (dissoc down :text) down)))
+      (cdp/send pg "Input.dispatchKeyEvent" down)
+      (cdp/send pg "Input.dispatchKeyEvent"
+                (assoc (dissoc spec :text) :type "keyUp" :modifiers mask))
+      nil))
+
+  (define (page/press pg sel key . opts-rest)
+    "Focus the element matching sel and press a key or chord: \"Enter\", \"Tab\", \"Escape\", arrows, any single character, or with modifiers (\"Control+a\", \"Meta+Shift+r\"). Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid) (call-on pg oid "function(){ this.focus(); }")))
+      (dispatch-key pg key)))
+
+  (define (page/type pg sel text . opts-rest)
+    "Focus the element matching sel and type text character by character with real key events — for pages reacting to each keystroke (autocomplete, masked inputs). Appends; use page/fill to replace. Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid) (call-on pg oid "function(){ this.focus(); }")))
+      (for-each (fn (ch) (dispatch-key pg (char->string ch)))
+                (string->list text))
+      nil))
+
+  (define (set-checked pg sel want opts)
+    (with-object pg (actionable-object pg sel (opt-timeout opts))
+      (fn (oid)
+        (when (not (= want (call-on pg oid "function(){ return !!this.checked; }")))
+          (click-object pg oid {}))))
+    nil)
+
+  (define (page/check pg sel . opts-rest)
+    "Ensure the checkbox/radio matching sel is checked (clicks only when needed). Options: :timeout ms."
+    (set-checked pg sel #t (if (null? opts-rest) {} (first opts-rest))))
+
+  (define (page/uncheck pg sel . opts-rest)
+    "Ensure the checkbox matching sel is unchecked (clicks only when needed). Options: :timeout ms."
+    (set-checked pg sel #f (if (null? opts-rest) {} (first opts-rest))))
+
+  (define (page/scroll pg dx dy . opts-rest)
+    "Scroll with a mouse-wheel event: positive dy scrolls down. Options: :selector (wheel over that element instead of the viewport center), :timeout ms."
+    (let* ((opts (if (null? opts-rest) {} (first opts-rest)))
+           (p    (if (get opts :selector)
+                   (with-object pg (actionable-object pg (get opts :selector)
+                                                     (opt-timeout opts))
+                     (fn (oid) (element-center pg oid)))
+                   (page/eval pg "({x: innerWidth/2, y: innerHeight/2})"))))
+      (cdp/send pg "Input.dispatchMouseEvent"
+                {:type "mouseWheel" :x (:x p) :y (:y p) :deltaX dx :deltaY dy})
+      nil))
+
+  ;; Mouse-based drag: press on the source, move in steps, release on the
+  ;; target. Drives sliders, canvases, and pointer-event UIs. HTML5
+  ;; draggable="true" drag-and-drop uses a separate DataTransfer pipeline that
+  ;; synthetic mouse events do not trigger.
+  (define (page/drag pg from-sel to-sel . opts-rest)
+    "Drag from one element's center to another's with real mouse events (press, move in steps, release). Options: :steps (default 10), :timeout ms."
+    (let* ((opts  (if (null? opts-rest) {} (first opts-rest)))
+           (steps (get opts :steps 10))
+           (from  (with-object pg (actionable-object pg from-sel (opt-timeout opts))
+                    (fn (oid) (element-center pg oid))))
+           (to    (with-object pg (actionable-object pg to-sel (opt-timeout opts))
+                    (fn (oid) (element-center pg oid)))))
+      (cdp/send pg "Input.dispatchMouseEvent"
+                {:type "mouseMoved" :x (:x from) :y (:y from)})
+      (cdp/send pg "Input.dispatchMouseEvent"
+                {:type "mousePressed" :x (:x from) :y (:y from)
+                 :button "left" :clickCount 1})
+      (let loop ((i 1))
+        (when (<= i steps)
+          (cdp/send pg "Input.dispatchMouseEvent"
+                    {:type "mouseMoved" :button "left"
+                     :x (+ (:x from) (* (- (:x to) (:x from)) (/ i steps)))
+                     :y (+ (:y from) (* (- (:y to) (:y from)) (/ i steps)))})
+          (loop (+ i 1))))
+      (cdp/send pg "Input.dispatchMouseEvent"
+                {:type "mouseReleased" :x (:x to) :y (:y to)
+                 :button "left" :clickCount 1})
+      nil))
+
+  (define (quads->box quads)
+    (let* ((q  (first quads))
+           (xs (list (nth q 0) (nth q 2) (nth q 4) (nth q 6)))
+           (ys (list (nth q 1) (nth q 3) (nth q 5) (nth q 7)))
+           (x0 (apply min xs)) (y0 (apply min ys)))
+      {:x x0 :y y0
+       :width (- (apply max xs) x0)
+       :height (- (apply max ys) y0)}))
+
+  (define (page/bounding-box pg sel . opts-rest)
+    "Return the element's bounding box in main-viewport coordinates: {:x :y :width :height}. Auto-waits for the element to be visible. Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (wait-state pg sel :visible (opt-timeout opts))
+      (let ((oid (resolve-object pg sel)))
+        (when (nil? oid)
+          (error (format "page/bounding-box: element ~a disappeared" sel)))
+        (with-object pg oid
+          (fn (o)
+            (call-on pg o
+              "function(){ this.scrollIntoView({block:'center', inline:'center'}); }")
+            (quads->box (:quads (cdp/send pg "DOM.getContentQuads" {:objectId o}))))))))
+
+  (define (page/upload pg sel paths . opts-rest)
+    "Set the files of an <input type=file> matching sel. `paths` is a list of absolute file paths (or one path). Options: :timeout ms."
+    (let ((opts  (if (null? opts-rest) {} (first opts-rest)))
+          (files (if (string? paths) (list paths) paths)))
+      (for-each (fn (p)
+                  (when (not (file/exists? p))
+                    (error (format "page/upload: file not found — ~a" p))))
+                files)
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid)
+          (cdp/send pg "DOM.setFileInputFiles" {:files files :objectId oid})))
+      nil))
+
+  (define (page/select pg sel value . opts-rest)
+    "Set a <select> and fire input/change events. `value` is an option value string, a list of values (multi-select), or {:label \"visible text\"}. Non-select elements get their value assigned directly. Options: :timeout ms."
+    (let* ((opts (if (null? opts-rest) {} (first opts-rest)))
+           (spec (cond ((string? value) {:values (list value)})
+                       ((map? value)
+                        (if (:label value)
+                          {:label (:label value)}
+                          (error "page/select: map value must be {:label \"...\"}")))
+                       (else {:values value}))))
+      (with-object pg (actionable-object pg sel (opt-timeout opts))
+        (fn (oid)
+          (call-on pg oid
+            (format "function(){ const spec = ~a;
+                       if (this.options) {
+                         for (const o of this.options)
+                           o.selected = spec.label != null
+                             ? o.text.trim() === spec.label
+                             : spec.values.includes(o.value);
+                       } else {
+                         this.value = spec.values ? spec.values[0] : spec.label;
+                       }
+                       this.dispatchEvent(new Event('input', {bubbles:true}));
+                       this.dispatchEvent(new Event('change', {bubbles:true})); }"
+                    (json/encode spec)))))
+      nil))
+
+  ;; ---------------------------------------------------------------- navigation
+
+  ;; In-flight request tracking per session, for :wait-until :networkidle.
+  ;; Handlers install once per session and maintain a set of open request ids.
+  (define network-inflight (mutable-cell/new {}))
+
+  (define (inflight-update! sid f)
+    (let ((all (mutable-cell/get network-inflight)))
+      (mutable-cell/set! network-inflight
+                         (assoc all sid (f (get all sid {}))))))
+
+  (define (ensure-network-counter! pg)
+    (let ((sid (:session-id pg)))
+      (when (nil? (get (mutable-cell/get network-inflight) sid))
+        (inflight-update! sid (fn (s) s))
+        (cdp/send pg "Network.enable")
+        (cdp/on! pg "Network.requestWillBeSent"
+                 (fn (ev) (inflight-update! sid
+                            (fn (s) (assoc s (get-in ev [:params :requestId]) #t)))))
+        (let ((done (fn (ev) (inflight-update! sid
+                               (fn (s) (dissoc s (get-in ev [:params :requestId])))))))
+          (cdp/on! pg "Network.loadingFinished" done)
+          (cdp/on! pg "Network.loadingFailed" done)))
+      nil))
+
+  (define (inflight-count pg)
+    (count (keys (get (mutable-cell/get network-inflight) (:session-id pg) {}))))
+
+  ;; Idle = no in-flight requests, twice in a row with a 500ms pump between —
+  ;; a page holding a connection open (EventSource, WebSocket) never idles.
+  (define (wait-network-idle pg deadline)
+    (let loop ()
+      (when (> (time-ms) deadline)
+        (error "page/goto: timed out waiting for network idle"))
+      (if (= 0 (inflight-count pg))
+        (begin
+          (cdp/pump pg 500)
+          (when (> (inflight-count pg) 0) (loop)))
+        (begin (cdp/pump pg 250) (loop)))))
+
+  (define (wait-navigated pg wait-until timeout)
+    (cond ((= wait-until :domcontentloaded)
+           (cdp/wait-event pg "Page.domContentEventFired" {:timeout timeout}))
+          ((= wait-until :load)
+           (cdp/wait-event pg "Page.loadEventFired" {:timeout timeout}))
+          ((= wait-until :networkidle)
+           (cdp/wait-event pg "Page.loadEventFired" {:timeout timeout})
+           (wait-network-idle pg (+ (time-ms) timeout)))
+          (else (error (format "sema-browser: unknown :wait-until ~a — use :load, :domcontentloaded, or :networkidle" wait-until))))
+    nil)
+
+  (define (clear-nav-events! pg)
+    (cdp/clear-events! pg "Page.loadEventFired")
+    (cdp/clear-events! pg "Page.domContentEventFired"))
+
+  (define (page/goto pg url . opts-rest)
+    "Navigate to url and wait for it. Options: :timeout ms (default 30000), :wait-until (:load default, :domcontentloaded, or :networkidle — no in-flight requests for 500ms)."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (when (= (get opts :wait-until :load) :networkidle)
+        (ensure-network-counter! pg))
+      (clear-nav-events! pg)
+      (let ((r (cdp/send pg "Page.navigate" {:url url})))
+        (when (:errorText r)
+          (error (format "page/goto: navigation to ~a failed — ~a" url (:errorText r))))
+        ;; A same-document navigation (e.g. "#anchor") has no loaderId and
+        ;; fires no load event — there is nothing to wait for.
+        (when (:loaderId r)
+          (wait-navigated pg (get opts :wait-until :load) (opt-timeout opts)))
+        nil)))
+
+  ;; History entries: current index and the list. Back/forward navigate to the
+  ;; adjacent entry and wait for load (skipping the wait for same-doc entries).
+  (define (history-step pg delta)
+    (let* ((h       (cdp/send pg "Page.getNavigationHistory"))
+           (idx     (+ (:currentIndex h) delta))
+           (entries (:entries h)))
+      (when (or (< idx 0) (>= idx (count entries)))
+        (error (format "sema-browser: no history entry to go ~a to"
+                       (if (< delta 0) "back" "forward"))))
+      (cdp/clear-events! pg "Page.loadEventFired")
+      (cdp/send pg "Page.navigateToHistoryEntry" {:entryId (:id (nth entries idx))})
+      (try (cdp/wait-event pg "Page.loadEventFired" {:timeout 10000})
+           (catch e nil))   ; same-document history steps fire no load event
+      nil))
+
+  (define (page/back pg)
+    "Go back one entry in the page's history, waiting for the load."
+    (history-step pg -1))
+
+  (define (page/forward pg)
+    "Go forward one entry in the page's history, waiting for the load."
+    (history-step pg 1))
+
+  (define (page/reload pg . opts-rest)
+    "Reload the page and wait for it. Options: :ignore-cache #t for a hard reload, :timeout ms, :wait-until (as page/goto)."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (when (= (get opts :wait-until :load) :networkidle)
+        (ensure-network-counter! pg))
+      (clear-nav-events! pg)
+      (cdp/send pg "Page.reload" {:ignoreCache (get opts :ignore-cache #f)})
+      (wait-navigated pg (get opts :wait-until :load) (opt-timeout opts))
+      nil))
+
+  (define (main-frame-id pg)
+    (get-in (cdp/send pg "Page.getFrameTree") [:frameTree :frame :id]))
+
+  (define (page/set-content pg html)
+    "Replace the page's document with the given HTML string."
+    (cdp/send pg "Page.setDocumentContent" {:frameId (main-frame-id pg) :html html})
+    nil)
+
+  ;; ---------------------------------------------------------------- emulation
+
+  (define (page/set-viewport! pg width height . opts-rest)
+    "Emulate a viewport of width x height CSS pixels. Options: :scale (deviceScaleFactor, default 1), :mobile #t."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (cdp/send pg "Emulation.setDeviceMetricsOverride"
+                {:width width :height height
+                 :deviceScaleFactor (get opts :scale 1)
+                 :mobile (get opts :mobile #f)})
+      nil))
+
+  (define (page/set-user-agent! pg ua)
+    "Override the page's User-Agent string for subsequent requests."
+    (cdp/send pg "Emulation.setUserAgentOverride" {:userAgent ua})
+    nil)
+
+  (define (page/set-media! pg opts)
+    "Emulate media features: {:color-scheme \"dark\"|\"light\"} for prefers-color-scheme, {:media \"print\"} for print styles, {:reduced-motion \"reduce\"}. Pass {} to reset."
+    (let ((features (append
+                      (if (:color-scheme opts)
+                        (list {:name "prefers-color-scheme" :value (:color-scheme opts)})
+                        (list))
+                      (if (:reduced-motion opts)
+                        (list {:name "prefers-reduced-motion" :value (:reduced-motion opts)})
+                        (list)))))
+      (cdp/send pg "Emulation.setEmulatedMedia"
+                {:media (get opts :media "") :features features})
+      nil))
+
+  (define (page/set-offline! pg offline)
+    "Emulate being offline (#t) or restore connectivity (#f)."
+    (cdp/send pg "Network.enable")
+    (cdp/send pg "Network.emulateNetworkConditions"
+              {:offline offline :latency 0
+               :downloadThroughput -1 :uploadThroughput -1})
+    nil)
+
+  (define (page/set-geolocation! pg latitude longitude . opts-rest)
+    "Override geolocation (and grant the permission). Options: :accuracy meters (default 1)."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (cdp/send (:conn pg) "Browser.grantPermissions" {:permissions ["geolocation"]})
+      (cdp/send pg "Emulation.setGeolocationOverride"
+                {:latitude latitude :longitude longitude
+                 :accuracy (get opts :accuracy 1)})
+      nil))
+
+  (define (page/set-timezone! pg timezone-id)
+    "Override the page's timezone, e.g. \"Europe/Oslo\" or \"America/New_York\"."
+    (cdp/send pg "Emulation.setTimezoneOverride" {:timezoneId timezone-id})
+    nil)
+
+  ;; ---------------------------------------------------------------- init scripts & console
+
+  (define (page/add-init-script! pg js)
+    "Run js in every new document before any page script — polyfills, flags, stubs. Applies from the next navigation. Returns an identifier."
+    (:identifier (cdp/send pg "Page.addScriptToEvaluateOnNewDocument" {:source js})))
+
+  (define (page/track-console! pg)
+    "Start recording console output and uncaught page errors; read them with page/console."
+    (cdp/send pg "Runtime.enable")
+    nil)
+
+  (define (console-arg->string a)
+    (cond ((not (nil? (:value a))) (format "~a" (:value a)))
+          ((:description a) (:description a))
+          (else (or (:type a) ""))))
+
+  (define (console-event->map ev)
+    (cond ((= "Runtime.consoleAPICalled" (:method ev))
+           {:type (get-in ev [:params :type])
+            :text (string/join (map console-arg->string (get-in ev [:params :args])) " ")})
+          ((= "Runtime.exceptionThrown" (:method ev))
+           {:type "error"
+            :text (let ((d (get-in ev [:params :exceptionDetails])))
+                    (or (:description (:exception d)) (:text d)))})
+          (else nil)))
+
+  (define (page/console pg)
+    "Return console messages and uncaught errors recorded since page/track-console!, as {:type :text}, oldest first."
+    (filter (fn (m) (not (nil? m)))
+            (map console-event->map (cdp/events pg))))
+
+  (define (page/clear-console! pg)
+    "Drop the recorded console messages and page errors."
+    (cdp/clear-events! pg "Runtime.consoleAPICalled")
+    (cdp/clear-events! pg "Runtime.exceptionThrown")
+    nil)
+
+  ;; ---------------------------------------------------------------- downloads
+
+  ;; The download dir is browser-wide (Browser.setDownloadBehavior), so one
+  ;; cell holds the last configured dir. ponytail: a second browser in the same
+  ;; process sharing downloads would need a per-connection registry.
+  (define download-dir (mutable-cell/new nil))
+
+  (define (page/downloads-to! pg dir)
+    "Send this browser's downloads to dir (created if missing) and enable download events for page/wait-for-download."
+    (file/mkdir dir)
+    (cdp/send (:conn pg) "Browser.setDownloadBehavior"
+              {:behavior "allow" :downloadPath dir :eventsEnabled #t})
+    (mutable-cell/set! download-dir dir)
+    nil)
+
+  (define (page/wait-for-download pg . opts-rest)
+    "Wait for the next download to finish and return {:path :filename :url}. Call page/downloads-to! first, then trigger the download (a click, a goto). Options: :timeout ms."
+    (let* ((opts    (if (null? opts-rest) {} (first opts-rest)))
+           (timeout (opt-timeout opts))
+           (conn    (:conn pg))
+           (begin-ev (cdp/wait-event conn "Browser.downloadWillBegin" {:timeout timeout}))
+           (guid     (get-in begin-ev [:params :guid])))
+      (cdp/wait-event conn "Browser.downloadProgress"
+                      {:timeout timeout
+                       :pred (fn (ev)
+                               (and (= guid (get-in ev [:params :guid]))
+                                    (= "completed" (get-in ev [:params :state]))))})
+      {:filename (get-in begin-ev [:params :suggestedFilename])
+       :url      (get-in begin-ev [:params :url])
+       :path     (format "~a/~a"
+                         (mutable-cell/get download-dir)
+                         (get-in begin-ev [:params :suggestedFilename]))}))
+
+  ;; ---------------------------------------------------------------- cookies
+
+  (define (page/cookies pg)
+    "Return the cookies visible to the page as maps with :name, :value, :domain, :path, :expires, :httpOnly, :secure."
+    (:cookies (cdp/send pg "Network.getCookies")))
+
+  (define (page/set-cookie! pg cookie)
+    "Set one cookie. Map keys: :name and :value (required), plus :url or :domain, :path, :expires (unix seconds), :httpOnly, :secure, :sameSite. Raises when the browser rejects it."
+    (when (or (nil? (:name cookie)) (nil? (:value cookie)))
+      (error "page/set-cookie!: cookie needs :name and :value"))
+    (let ((c (if (or (:url cookie) (:domain cookie))
+               cookie
+               (assoc cookie :url (page/url pg)))))
+      (when (not (:success (cdp/send pg "Network.setCookie" c)))
+        (error (format "page/set-cookie!: browser rejected cookie ~a" (:name cookie))))
+      nil))
+
+  (define (page/clear-cookies! pg)
+    "Delete all browser cookies."
+    (cdp/send pg "Network.clearBrowserCookies")
+    nil)
+
+  ;; ---------------------------------------------------------------- dialogs
+
+  (define (page/on-dialog! pg action . prompt-rest)
+    "Auto-respond to alert/confirm/prompt dialogs: action is :accept or :dismiss, with an optional prompt-text answer for prompt(). Registers a handler; returns its id (cdp/off! to remove). Without a handler an open dialog blocks the page's JS."
+    (let ((accept      (= action :accept))
+          (prompt-text (if (null? prompt-rest) nil (first prompt-rest))))
+      (cdp/on! pg "Page.javascriptDialogOpening"
+               (fn (ev)
+                 (cdp/send pg "Page.handleJavaScriptDialog"
+                           (if prompt-text
+                             {:accept accept :promptText prompt-text}
+                             {:accept accept}))))))
+
+  ;; ---------------------------------------------------------------- network
+
+  (define (page/track-network! pg)
+    "Start recording the page's network traffic (enables the Network domain). Events accumulate while commands run; read them with page/requests."
+    (cdp/send pg "Network.enable")
+    nil)
+
+  (define (response-event->map ev)
+    (let ((r (get-in ev [:params :response])))
+      {:url (:url r)
+       :status (:status r)
+       :mime-type (:mimeType r)
+       :request-id (get-in ev [:params :requestId])
+       :type (get-in ev [:params :type])}))
+
+  (define (page/requests pg)
+    "Return the responses recorded since page/track-network! as maps with :url, :status, :mime-type, :type, :request-id — oldest first."
+    (map response-event->map
+         (filter (fn (ev) (= "Network.responseReceived" (:method ev)))
+                 (cdp/events pg))))
+
+  (define (page/wait-for-response pg url-part . opts-rest)
+    "Wait for a response whose URL contains url-part and return it as a map (see page/requests). Requires page/track-network!. Options: :timeout ms."
+    (let ((opts (if (null? opts-rest) {} (first opts-rest))))
+      (response-event->map
+        (cdp/wait-event pg "Network.responseReceived"
+                        {:timeout (opt-timeout opts)
+                         :pred (fn (ev)
+                                 (string/contains? (get-in ev [:params :response :url])
+                                                   url-part))}))))
+
+  (define (page/response-body pg request-id)
+    "Return the body of a recorded response by its :request-id (from page/requests or page/wait-for-response). Text bodies come back as a string, binary ones as a bytevector. Requires page/track-network!, and the body must still be held by the browser (it is dropped on navigation). Retries briefly while the response is still streaming."
+    ;; responseReceived fires before the body finishes loading — retry until
+    ;; loadingFinished has landed (bounded, then surface the real error).
+    (let loop ((tries 0))
+      (let ((r (try (cdp/send pg "Network.getResponseBody" {:requestId request-id})
+                    (catch e
+                      (if (and (< tries 20)
+                               (string/contains? (:message e) "No data found"))
+                        :retry
+                        (raise e))))))
+        (if (= r :retry)
+          (begin (cdp/pump pg 100) (loop (+ tries 1)))
+          (if (:base64Encoded r)
+            (base64/decode-bytes (:body r))
+            (:body r))))))
+
+  ;; WebSocket traffic rides the same Network events as HTTP. Fold the buffered
+  ;; events once: creations map request ids to URLs, frame events become rows.
+  (define (page/websocket-frames pg)
+    "Return WebSocket frames recorded since page/track-network! as {:url :direction (:sent or :received) :opcode :payload}, oldest first."
+    (let loop ((evs (cdp/events pg)) (urls {}) (acc (list)))
+      (if (null? evs)
+        acc
+        (let* ((ev  (first evs))
+               (m   (:method ev))
+               (rid (get-in ev [:params :requestId])))
+          (cond
+            ((= m "Network.webSocketCreated")
+             (loop (rest evs) (assoc urls rid (get-in ev [:params :url])) acc))
+            ((or (= m "Network.webSocketFrameSent")
+                 (= m "Network.webSocketFrameReceived"))
+             (loop (rest evs) urls
+                   (append acc
+                           (list {:url (get urls rid)
+                                  :direction (if (= m "Network.webSocketFrameSent")
+                                               :sent :received)
+                                  :opcode (get-in ev [:params :response :opcode])
+                                  :payload (get-in ev [:params :response :payloadData])}))))
+            (else (loop (rest evs) urls acc)))))))
+
+  ;; ---------------------------------------------------------------- profiling
+
+  (define (page/set-cpu-throttle! pg rate)
+    "Slow the page's CPU by a factor (2 = half speed). 1 restores full speed."
+    (cdp/send pg "Emulation.setCPUThrottlingRate" {:rate rate})
+    nil)
+
+  (define (page/start-js-coverage! pg)
+    "Start collecting JS coverage; navigate/run the code, then read it with page/stop-js-coverage."
+    (cdp/send pg "Profiler.enable")
+    (cdp/send pg "Profiler.startPreciseCoverage" {:callCount #f :detailed #f})
+    nil)
+
+  ;; Approximation: total = the largest end offset seen; used = total minus the
+  ;; spans of functions that never ran. Function ranges overlap (the top-level
+  ;; script encloses every function), so summing executed ranges would double
+  ;; count — subtracting the dead ones does not, except for functions nested
+  ;; inside other dead functions. Good for "how much of this file ran", not a
+  ;; substitute for exact line coverage.
+  (define (script-coverage script)
+    (let* ((ranges (foldl (fn (acc f) (append acc (:ranges f)))
+                          (list)
+                          (:functions script)))
+           (total  (foldl (fn (acc r) (max acc (:endOffset r))) 0 ranges))
+           (dead   (foldl (fn (acc r)
+                            (if (= (:count r) 0)
+                              (+ acc (- (:endOffset r) (:startOffset r)))
+                              acc))
+                          0 ranges)))
+      {:url (:url script)
+       :used-bytes (max 0 (- total dead))
+       :total-bytes total}))
+
+  (define (page/stop-js-coverage pg)
+    "Stop coverage collection and return per-script {:url :used-bytes :total-bytes} (byte counts are an approximation from executed function ranges)."
+    (let ((result (:result (cdp/send pg "Profiler.takePreciseCoverage"))))
+      (cdp/send pg "Profiler.stopPreciseCoverage")
+      (cdp/send pg "Profiler.disable")
+      (map script-coverage
+           (filter (fn (s) (not (= "" (or (:url s) "")))) result))))
+
+  ;; ---------------------------------------------------------------- clipboard
+
+  (define (grant-clipboard! pg)
+    (cdp/send (:conn pg) "Browser.grantPermissions"
+              {:permissions ["clipboardReadWrite" "clipboardSanitizedWrite"]}))
+
+  (define (page/clipboard-write! pg text)
+    "Write text to the clipboard (grants the permission). Requires a secure context — localhost or https, not data: URLs."
+    (grant-clipboard! pg)
+    (page/eval pg (format "navigator.clipboard.writeText(~a).then(() => true)"
+                          (json/encode text)))
+    nil)
+
+  (define (page/clipboard-read pg)
+    "Read the clipboard's text (grants the permission). Requires a secure context — localhost or https, not data: URLs."
+    (grant-clipboard! pg)
+    (page/eval pg "navigator.clipboard.readText()"))
+
+  ;; ---------------------------------------------------------------- devices
+
+  (define device-presets
+    {"iPhone 14"
+     {:width 390 :height 844 :scale 3 :mobile #t
+      :ua "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"}
+     "Pixel 7"
+     {:width 412 :height 915 :scale 2.625 :mobile #t
+      :ua "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"}
+     "iPad Mini"
+     {:width 768 :height 1024 :scale 2 :mobile #t
+      :ua "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"}
+     "Desktop 1080p"
+     {:width 1920 :height 1080 :scale 1 :mobile #f
+      :ua "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"}})
+
+  (define (browser/devices)
+    "List the device preset names usable with page/emulate-device!."
+    (keys device-presets))
+
+  (define (page/emulate-device! pg name)
+    "Emulate a device preset by name — viewport, scale, mobile flag, and User-Agent. See browser/devices for the names."
+    (let ((d (get device-presets name)))
+      (when (nil? d)
+        (error (format "page/emulate-device!: unknown device ~a — known: ~a"
+                       name (string/join (keys device-presets) ", "))))
+      (page/set-viewport! pg (:width d) (:height d)
+                          {:scale (:scale d) :mobile (:mobile d)})
+      (page/set-user-agent! pg (:ua d))
+      nil))
+
+  ;; ---------------------------------------------------------------- screencast
+
+  ;; Frames only arrive while the connection pumps (any page/* call or
+  ;; cdp/pump), and each one must be acked or Chrome stops sending more.
+  (define (page/start-screencast! pg dir)
+    "Record the page as numbered PNG frames into dir (created if missing) until page/stop-screencast!. Frames arrive while commands run — use (cdp/pump pg ms) to capture during idle stretches. Returns a handle for page/stop-screencast!."
+    (file/mkdir dir)
+    (let* ((counter (mutable-cell/new 0))
+           (hid (cdp/on! pg "Page.screencastFrame"
+                  (fn (ev)
+                    (let ((n (mutable-cell/get counter)))
+                      (mutable-cell/set! counter (+ n 1))
+                      (file/write-bytes
+                        (format "~a/frame-~a.png" dir (+ 100000 n))
+                        (base64/decode-bytes (get-in ev [:params :data]))))
+                    (cdp/send pg "Page.screencastFrameAck"
+                              {:sessionId (get-in ev [:params :sessionId])})))))
+      (cdp/send pg "Page.startScreencast" {:format "png"})
+      {:handler-id hid :dir dir}))
+
+  (define (page/stop-screencast! pg handle)
+    "Stop a screencast from page/start-screencast! and return the written frame paths, in order."
+    (cdp/send pg "Page.stopScreencast")
+    (cdp/off! pg (:handler-id handle))
+    (sort (filter (fn (p) (string/contains? p "frame-"))
+                  (map (fn (f) (format "~a/~a" (:dir handle) f))
+                       (file/list (:dir handle))))))
+
+  ;; ---------------------------------------------------------------- frames
+
+  (define (flatten-frames node parent-id acc)
+    (let* ((f    (:frame node))
+           (acc2 (append acc (list {:id (:id f)
+                                    :url (:url f)
+                                    :name (or (:name f) "")
+                                    :parent parent-id}))))
+      (foldl (fn (a child) (flatten-frames child (:id f) a))
+             acc2
+             (or (:childFrames node) (list)))))
+
+  (define (page/frames pg)
+    "List the page's frames as maps with :id, :url, :name, :parent (nil for the main frame)."
+    (flatten-frames (:frameTree (cdp/send pg "Page.getFrameTree")) nil (list)))
+
+  (define (frame-matches? f spec)
+    (or (= spec (:id f))
+        (= spec (:name f))
+        (string/contains? (:url f) spec)))
+
+  (define (page/frame pg spec)
+    "Return a frame handle for the child frame whose id, name, or URL (substring) matches spec. The handle works like a page for selector actions, page/eval, page/text, page/click, page/fill, page/snapshot, refs, ... — all scoped to that frame. Cross-origin frames that Chrome isolates into their own process (OOPIFs) are not in this page's tree; adopt those via browser/pages."
+    (let ((match (first (filter (fn (f) (and (:parent f) (frame-matches? f spec)))
+                                (page/frames pg)))))
+      (when (nil? match)
+        (error (format "page/frame: no child frame matching ~a — frames: ~a"
+                       spec (map (fn (f) (:url f)) (page/frames pg)))))
+      (assoc pg :frame-id (:id match) :ctx-cell (mutable-cell/new nil))))
+
+  (define (page/eval-in-frame pg frame-id js)
+    "Evaluate a JS expression inside a specific frame by id (see page/frames) and return its value. Runs in an isolated world, so it sees the frame's DOM but not its page-script variables."
+    (page/eval (assoc pg :frame-id frame-id :ctx-cell (mutable-cell/new nil)) js))
+
+  ;; ---------------------------------------------------------------- interception
+  ;;
+  ;; Fetch-domain request interception. One interceptor at a time per page:
+  ;; the handler sees every request before it leaves and decides its fate.
+  ;; Decisions are made while the connection pumps (during any page/* call),
+  ;; the same way cdp/on! handlers run.
+
+  (define (headers->list headers)
+    (map (fn (k) {:name (if (keyword? k) (keyword/to-string k) k)
+                  :value (get headers k)})
+         (keys headers)))
+
+  (define (respond-to-request! pg request-id action)
+    (cond
+      ((or (nil? action) (= action :continue))
+       (cdp/send pg "Fetch.continueRequest" {:requestId request-id}))
+      ((= action :abort)
+       (cdp/send pg "Fetch.failRequest" {:requestId request-id
+                                         :errorReason "BlockedByClient"}))
+      ((map? action)
+       (cond
+         ((:fulfill action)
+          (let ((f (:fulfill action)))
+            (cdp/send pg "Fetch.fulfillRequest"
+                      {:requestId request-id
+                       :responseCode (get f :status 200)
+                       :responseHeaders (headers->list (get f :headers {}))
+                       :body (base64/encode (get f :body ""))})))
+         ((:continue action)
+          (let* ((c    (:continue action))
+                 (base {:requestId request-id})
+                 (base (if (:url c) (assoc base :url (:url c)) base))
+                 (base (if (:method c) (assoc base :method (:method c)) base))
+                 (base (if (:headers c)
+                         (assoc base :headers (headers->list (:headers c)))
+                         base))
+                 (base (if (:post-data c)
+                         (assoc base :postData (base64/encode (:post-data c)))
+                         base)))
+            (cdp/send pg "Fetch.continueRequest" base)))
+         (else
+          (error "page/on-request!: handler returned a map without :fulfill or :continue"))))
+      (else
+       (error (format "page/on-request!: handler must return :continue, :abort, {:fulfill ...}, or {:continue ...} — got ~a" action)))))
+
+  (define (page/on-request! pg handler)
+    "Intercept every request the page makes. The handler receives {:url :method :resource-type :headers :request-id} and returns :continue (or nil) to let it through, :abort to block it, {:fulfill {:status :headers :body}} to answer it without the network, or {:continue {:url :method :headers :post-data}} to rewrite it. Returns an interceptor id for page/stop-intercept!. One interceptor per page — stop the old one first."
+    (cdp/send pg "Fetch.enable" {:patterns [{:urlPattern "*"}]})
+    (cdp/on! pg "Fetch.requestPaused"
+             (fn (ev)
+               (let* ((p   (:params ev))
+                      (req {:request-id (:requestId p)
+                            :url (get-in p [:request :url])
+                            :method (get-in p [:request :method])
+                            :headers (get-in p [:request :headers])
+                            :resource-type (:resourceType p)}))
+                 ;; A handler error must not leave the request hanging forever.
+                 (try (respond-to-request! pg (:requestId p) (handler req))
+                      (catch e
+                        (try (cdp/send pg "Fetch.continueRequest"
+                                       {:requestId (:requestId p)})
+                             (catch e2 nil))
+                        (raise e)))))))
+
+  (define (page/block! pg patterns)
+    "Block every request whose URL contains any of the given substrings; everything else continues. Returns an interceptor id for page/stop-intercept!."
+    (let ((pats (if (string? patterns) (list patterns) patterns)))
+      (page/on-request! pg
+        (fn (req)
+          (if (first (filter (fn (p) (string/contains? (:url req) p)) pats))
+            :abort
+            :continue)))))
+
+  (define (page/authenticate! pg username password)
+    "Answer HTTP basic/proxy auth challenges with these credentials. Returns an interceptor id for page/stop-intercept!. Owns the Fetch domain like page/on-request! — the two are mutually exclusive until stopped. A challenge the credentials already failed once is cancelled rather than re-answered, so a wrong password fails instead of looping."
+    (cdp/send pg "Fetch.enable" {:handleAuthRequests #t :patterns [{:urlPattern "*"}]})
+    (let ((answered (mutable-cell/new {}))
+          (pass-id  (cdp/on! pg "Fetch.requestPaused"
+                             (fn (ev)
+                               (try (cdp/send pg "Fetch.continueRequest"
+                                              {:requestId (get-in ev [:params :requestId])})
+                                    (catch e nil))))))
+      (let ((auth-id (cdp/on! pg "Fetch.authRequired"
+                              (fn (ev)
+                                (let ((rid (get-in ev [:params :requestId])))
+                                  (if (get (mutable-cell/get answered) rid)
+                                    (cdp/send pg "Fetch.continueWithAuth"
+                                              {:requestId rid
+                                               :authChallengeResponse {:response "CancelAuth"}})
+                                    (begin
+                                      (mutable-cell/set! answered
+                                        (assoc (mutable-cell/get answered) rid #t))
+                                      (cdp/send pg "Fetch.continueWithAuth"
+                                                {:requestId rid
+                                                 :authChallengeResponse
+                                                 {:response "ProvideCredentials"
+                                                  :username username
+                                                  :password password}}))))))))
+        (list pass-id auth-id))))
+
+  (define (page/stop-intercept! pg interceptor-id)
+    "Remove an interceptor from page/on-request!, page/block!, or page/authenticate! (a single id or a list of ids) and stop intercepting."
+    (for-each (fn (id) (cdp/off! pg id))
+              (if (list? interceptor-id) interceptor-id (list interceptor-id)))
+    (cdp/send pg "Fetch.disable")
+    nil)
+
+  ;; ---------------------------------------------------------------- capture
+
+  (define (page/screenshot pg . opts-rest)
+    "Capture a screenshot as PNG bytes. Options: :path (write to file and return the path instead), :format (\"png\" default, \"jpeg\", \"webp\"), :quality (0-100, jpeg/webp), :full-page (capture beyond the viewport), :selector (capture just that element)."
+    (let* ((opts   (if (null? opts-rest) {} (first opts-rest)))
+           (params (assoc (if (get opts :quality)
+                            {:quality (get opts :quality)}
+                            {})
+                          :format (get opts :format "png")
+                          :captureBeyondViewport (get opts :full-page #f)))
+           (params (if (get opts :selector)
+                     (assoc params :clip
+                            (assoc (page/bounding-box pg (get opts :selector)
+                                                      {:timeout (opt-timeout opts)})
+                                   :scale 1))
+                     params))
+           (r     (cdp/send pg "Page.captureScreenshot" params))
+           (bytes (base64/decode-bytes (:data r))))
+      (if (get opts :path)
+        (begin (file/write-bytes (get opts :path) bytes) (get opts :path))
+        bytes)))
+
+  (define (page/pdf pg . opts-rest)
+    "Print the page to PDF (headless only). Returns the bytes, or writes to :path and returns the path. Options: :path, :landscape #t, :scale (0.1-2), :page-ranges (\"1-3\")."
+    (let* ((opts   (if (null? opts-rest) {} (first opts-rest)))
+           (params (foldl (fn (m kv)
+                            (if (nil? (first (rest kv))) m (apply assoc m kv)))
+                          {:landscape (get opts :landscape #f)}
+                          (list (list :scale (get opts :scale))
+                                (list :pageRanges (get opts :page-ranges)))))
+           (bytes  (base64/decode-bytes (:data (cdp/send pg "Page.printToPDF" params)))))
+      (if (get opts :path)
+        (begin (file/write-bytes (get opts :path) bytes) (get opts :path))
+        bytes)))
+
+  ;; ---------------------------------------------------------------- snapshot (agent-facing)
+  ;;
+  ;; page/snapshot renders the accessibility tree the way a screen reader sees
+  ;; the page: one line per node, "- role \"name\" [ref=eNNN]". The ref is the
+  ;; element's backend DOM node id — pass it to page/click-ref / page/fill-ref
+  ;; to act on it. Orders of magnitude smaller than HTML; grep it, don't parse it.
+
+  (define always-skip-roles {"InlineTextBox" #t "LineBreak" #t})
+  (define anonymous-skip-roles {"none" #t "generic" #t})
+
+  (define (ax-value node key)
+    (get (or (get node key) {}) :value ""))
+
+  ;; Skip nodes that add no information: layout wrappers with no name, and text
+  ;; leaves that just repeat their parent's accessible name.
+  (define (ax-line node depth parent-name)
+    (let ((role (ax-value node :role))
+          (name (ax-value node :name))
+          (ref  (:backendDOMNodeId node)))
+      (cond ((get always-skip-roles role) nil)
+            ((and (get anonymous-skip-roles role) (= name "")) nil)
+            ((and (= role "StaticText") (= name parent-name)) nil)
+            (else
+             (string/join
+               (list (string/join (map (fn (_) "  ") (range depth)) "")
+                     "- " role
+                     (if (= name "") "" (format " ~s" name))
+                     (if (nil? ref) "" (format " [ref=e~a]" ref)))
+               "")))))
+
+  (define (render-ax by-id node depth parent-name acc)
+    (let* ((name (ax-value node :name))
+           (line (if (:ignored node) nil (ax-line node depth parent-name)))
+           (next-depth (if (nil? line) depth (+ depth 1)))
+           (next-parent (if (nil? line) parent-name name))
+           (acc2 (if (nil? line) acc (append acc (list line)))))
+      (let loop ((ids (or (:childIds node) (list))) (a acc2))
+        (if (null? ids)
+          a
+          (loop (rest ids)
+                (let ((child (get by-id (first ids))))
+                  (if (nil? child) a (render-ax by-id child next-depth next-parent a))))))))
+
+  (define (page/snapshot pg)
+    "Render the page's accessibility tree as compact text, one node per line with a [ref=eNNN] handle usable with page/click-ref and page/fill-ref. On a frame handle, renders that frame's tree."
+    (cdp/send pg "Accessibility.enable")
+    (let* ((nodes (:nodes (cdp/send pg "Accessibility.getFullAXTree"
+                                    (if (:frame-id pg)
+                                      {:frameId (:frame-id pg)}
+                                      {}))))
+           (by-id (foldl (fn (m n) (assoc m (:nodeId n) n)) {} nodes)))
+      (if (null? nodes)
+        ""
+        (string/join (render-ax by-id (first nodes) 0 "" (list)) "\n"))))
+
+  (define (ref-object pg ref)
+    (let ((bid (string->number (substring ref 1 (string-length ref)))))
+      (:objectId (:object (cdp/send pg "DOM.resolveNode" {:backendNodeId bid})))))
+
+  (define (page/click-ref pg ref)
+    "Click the element behind a [ref=eNNN] handle from page/snapshot."
+    (with-object pg (ref-object pg ref) (fn (oid) (click-object pg oid {}))))
+
+  (define (page/fill-ref pg ref text)
+    "Fill the element behind a [ref=eNNN] handle from page/snapshot."
+    (with-object pg (ref-object pg ref) (fn (oid) (fill-object pg oid text)))))

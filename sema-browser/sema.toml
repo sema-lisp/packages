@@ -1,0 +1,10 @@
+[package]
+name = "sema-browser"
+version = "0.1.0"
+description = "Drive a real browser over CDP: navigate, click, fill, wait, screenshot, and agent-facing page snapshots"
+entrypoint = "package.sema"
+license = "MIT"
+repository = "https://github.com/sema-lisp/packages"
+
+[deps]
+sema-cdp = "0.1.0"

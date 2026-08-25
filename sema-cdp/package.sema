@@ -1,0 +1,377 @@
+;; sema-cdp — Chrome DevTools Protocol client: launch, connect, send commands, wait for events
+;;
+;; Raw protocol transport. Knows nothing about pages or selectors — that layer
+;; lives in sema-browser. Works against anything speaking CDP: Chrome, Edge,
+;; Brave, chrome-headless-shell, or an already-running browser started with
+;; --remote-debugging-port.
+
+(module sema-cdp
+  (export cdp/find-chrome
+          cdp/browser-candidates
+          cdp/launch
+          cdp/connect
+          cdp/close!
+          cdp/send
+          cdp/targets
+          cdp/new-target!
+          cdp/attach!
+          cdp/detach!
+          cdp/on!
+          cdp/off!
+          cdp/pump
+          cdp/wait-event
+          cdp/events
+          cdp/clear-events!
+          cdp/version)
+
+  ;; ---------------------------------------------------------------- helpers
+
+  (define default-timeout 30000)
+  (define max-buffered-events 500)
+
+  ;; Fixed install locations, ordered Chrome, Chromium, Brave, Edge per platform.
+  (define static-candidates
+    [;; macOS
+     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+     "/Applications/Chromium.app/Contents/MacOS/Chromium"
+     "/opt/homebrew/bin/chromium"
+     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+     ;; Linux
+     "/usr/bin/google-chrome"
+     "/usr/bin/google-chrome-stable"
+     "/usr/bin/chromium"
+     "/usr/bin/chromium-browser"
+     "/usr/bin/brave-browser"])
+
+  ;; Windows installs live under roots named by env vars (per-machine and
+  ;; per-user); the vars are unset on other platforms, so those roots vanish.
+  (define windows-suffixes
+    ["Google/Chrome/Application/chrome.exe"
+     "Chromium/Application/chrome.exe"
+     "BraveSoftware/Brave-Browser/Application/brave.exe"
+     "Microsoft/Edge/Application/msedge.exe"])
+
+  (define (windows-candidates roots)
+    (let ((real (filter (fn (r) (not (nil? r))) roots)))
+      (foldl (fn (acc suffix)
+               (append acc (map (fn (root) (format "~a/~a" root suffix)) real)))
+             (list)
+             windows-suffixes)))
+
+  (define (cdp/browser-candidates)
+    "Return the browser binary paths cdp/find-chrome probes on this machine, in priority order (Chrome, Chromium, Brave, Edge). Entries are candidates — most will not exist."
+    (append static-candidates
+            (windows-candidates (list (env "PROGRAMFILES")
+                                      (env "PROGRAMFILES(X86)")
+                                      (env "LOCALAPPDATA")))))
+
+  (define (first-existing paths)
+    (if (null? paths)
+      nil
+      (if (file/exists? (first paths))
+        (first paths)
+        (first-existing (rest paths)))))
+
+  (define (cdp/find-chrome)
+    "Return the path of a Chrome-compatible browser binary, or nil if none is found. Checks the SEMA_CHROME env var first, then well-known install locations on macOS, Linux, and Windows (see cdp/browser-candidates)."
+    (let ((from-env (env "SEMA_CHROME")))
+      (if (and from-env (file/exists? from-env))
+        from-env
+        (first-existing (cdp/browser-candidates)))))
+
+  ;; A connection is a map:
+  ;;   {:ws <websocket> :cell <mutable-cell> :proc <pid or nil> :user-data-dir <path or nil>}
+  ;; The cell holds {:next-id int :events (list of event maps) :handlers (list of {:sid :method :fn})}.
+  ;; A session (from cdp/attach!) is {:conn conn :session-id str :target-id str} —
+  ;; cdp/send and cdp/wait-event accept either a connection or a session.
+
+  (define (conn-of target) (or (:conn target) target))
+
+  (define (make-conn sock pid data-dir owns-dir)
+    {:ws sock
+     :cell (mutable-cell/new {:next-id 1 :events (list) :handlers (list)
+                              :next-handler-id 1 :responses {}})
+     :proc pid
+     :user-data-dir data-dir
+     :owns-data-dir owns-dir})
+
+  (define (cell-get conn key) (get (mutable-cell/get (:cell conn)) key))
+
+  (define (cell-set! conn key value)
+    (mutable-cell/set! (:cell conn) (assoc (mutable-cell/get (:cell conn)) key value)))
+
+  ;; ---------------------------------------------------------------- launch / connect
+
+  (define (wait-for-port-file path deadline)
+    (cond ((file/exists? path)
+           (let ((content (string/trim (file/read path))))
+             (if (= content "")
+               (begin (sleep 50) (wait-for-port-file path deadline))
+               content)))
+          ((> (time-ms) deadline)
+           (error (format "cdp/launch: browser did not write ~a within 20s — check the binary launches, or pass {:chrome \"/path\"}" path)))
+          (else (sleep 100) (wait-for-port-file path deadline))))
+
+  (define (cdp/launch . opts-rest)
+    "Launch a Chrome-compatible browser with remote debugging and return a connection. Options map: :headless (default #t), :chrome (binary path), :args (extra CLI args), :user-data-dir (default: fresh dir under the system temp dir)."
+    (let* ((opts     (if (null? opts-rest) {} (first opts-rest)))
+           (chrome   (or (get opts :chrome) (cdp/find-chrome)))
+           (own-dir  (nil? (get opts :user-data-dir)))
+           (data-dir (or (get opts :user-data-dir)
+                         (format "~a/sema-cdp-~a" (sys/temp-dir) (time-ms)))))
+      (when (nil? chrome)
+        (error "cdp/launch: no Chrome-compatible browser found — install Chrome/Chromium, set SEMA_CHROME, or pass {:chrome \"/path\"}"))
+      (file/mkdir data-dir)
+      (let* ((argv (append
+                     (list chrome
+                           "--remote-debugging-port=0"
+                           (format "--user-data-dir=~a" data-dir)
+                           "--no-first-run"
+                           "--no-default-browser-check"
+                           "--disable-background-networking"
+                           ;; A page restored from the back/forward cache stops
+                           ;; acking synthetic wheel events (headless), hanging
+                           ;; later Input commands. Puppeteer and Playwright
+                           ;; disable the cache for the same reason.
+                           "--disable-features=BackForwardCache")
+                     (if (get opts :headless #t) (list "--headless=new") (list))
+                     (get opts :args (list))
+                     (list "about:blank")))
+             (pid       (proc/spawn argv))
+             (port-file (format "~a/DevToolsActivePort" data-dir))
+             (content   (wait-for-port-file port-file (+ (time-ms) 20000)))
+             (lines     (string/split content "\n"))
+             (port      (string->number (first lines)))
+             (path      (first (rest lines)))
+             (sock      (ws/connect (format "ws://127.0.0.1:~a~a" port path)
+                                    {:timeout 10000})))
+        (make-conn sock pid data-dir own-dir))))
+
+  (define (cdp/connect url)
+    "Connect to an already-running browser. Accepts a ws:// debugger URL, or an http:// devtools address (e.g. \"http://localhost:9222\") whose /json/version endpoint is used to discover it."
+    (let ((ws-url (if (string/starts-with? url "ws")
+                    url
+                    (let ((resp (http/get (format "~a/json/version" url))))
+                      (get (json/decode (:body resp)) :webSocketDebuggerUrl)))))
+      (when (nil? ws-url)
+        (error (format "cdp/connect: no webSocketDebuggerUrl at ~a — is the browser running with --remote-debugging-port?" url)))
+      (make-conn (ws/connect ws-url {:timeout 10000}) nil nil #f)))
+
+  (define (cdp/close! conn)
+    "Close the browser: ask it to shut down via Browser.close, close the websocket, kill the spawned process if this connection launched it, and delete the temp profile dir if cdp/launch created it."
+    (try (cdp/send conn "Browser.close" {} {:timeout 3000}) (catch e nil))
+    (try (ws/close (:ws conn)) (catch e nil))
+    (when (:proc conn)
+      (try (proc/kill (:proc conn)) (catch e nil))
+      (try (proc/wait (:proc conn)) (catch e nil)))
+    ;; Only remove profile dirs this package generated itself — never one the
+    ;; caller passed in. The name check is a second guard against deleting
+    ;; anything else by accident.
+    (when (and (:owns-data-dir conn)
+               (:user-data-dir conn)
+               (string/contains? (:user-data-dir conn) "/sema-cdp-"))
+      (try (proc/wait (proc/spawn ["rm" "-rf" (:user-data-dir conn)]))
+           (catch e nil)))
+    nil)
+
+  ;; ---------------------------------------------------------------- message pump
+
+  ;; CDP interleaves command responses and events on one websocket, so every
+  ;; receive goes through pump-once: events are buffered (and dispatched to
+  ;; cdp/on! handlers), responses are returned to the waiting sender.
+  ;; ponytail: pull-based single-threaded pump — move to an async reader task +
+  ;; channels if concurrent multi-page use ever needs it.
+
+  (define (dispatch-event! conn msg)
+    (let ((events (cell-get conn :events)))
+      (cell-set! conn :events
+                 (append (if (>= (count events) max-buffered-events)
+                           (rest events)
+                           events)
+                         (list msg))))
+    (for-each (fn (h)
+                (when (and (= (:method h) (:method msg))
+                           (or (nil? (:sid h)) (= (:sid h) (:sessionId msg))))
+                  ((:fn h) msg)))
+              (cell-get conn :handlers)))
+
+  ;; Responses are stashed by id rather than returned directly: an event
+  ;; handler may itself call cdp/send (a reentrant pump), and its receives must
+  ;; not swallow the outer command's response. The stash is capped so responses
+  ;; to commands whose sender already timed out cannot accumulate forever.
+  (define max-stashed-responses 100)
+
+  (define (stash-response! conn msg)
+    (let ((responses (assoc (cell-get conn :responses) (:id msg) msg)))
+      (cell-set! conn :responses
+                 (if (> (count responses) max-stashed-responses)
+                   (dissoc responses (apply min (keys responses)))
+                   responses))))
+
+  (define (take-response! conn id)
+    (let ((msg (get (cell-get conn :responses) id)))
+      (when msg
+        (cell-set! conn :responses (dissoc (cell-get conn :responses) id)))
+      msg))
+
+  ;; Receive one frame: events are buffered/dispatched, responses stashed.
+  ;; Returns :got when a frame was processed, :timeout when nothing arrived,
+  ;; nil when the socket closed.
+  (define (pump-once conn timeout-ms)
+    (let ((frame (ws/recv-timeout (:ws conn) timeout-ms)))
+      (cond ((= frame :timeout) :timeout)
+            ((nil? frame) nil)
+            (else
+             (let ((msg (json/decode (:text frame))))
+               (if (:method msg)
+                 (dispatch-event! conn msg)
+                 (stash-response! conn msg))
+               :got)))))
+
+  (define (recv-response conn id deadline)
+    (let ((stashed (take-response! conn id)))
+      (if stashed
+        stashed
+        (let ((remaining (- deadline (time-ms))))
+          (when (<= remaining 0)
+            (error (format "cdp/send: timed out waiting for response ~a" id)))
+          (let ((r (pump-once conn remaining)))
+            (cond ((= r :timeout)
+                   (error (format "cdp/send: timed out waiting for response ~a" id)))
+                  ((nil? r)
+                   (error "cdp/send: connection closed while waiting for response"))
+                  (else (recv-response conn id deadline))))))))
+
+  ;; ---------------------------------------------------------------- commands
+
+  (define (cdp/send target method . extra)
+    "Send a CDP command and return its result map. `target` is a connection or a session (from cdp/attach!). Optional: params map, then options map {:timeout ms}. Raises on a CDP error response, including the method, code, and message."
+    (let* ((conn    (conn-of target))
+           (params  (if (null? extra) {} (first extra)))
+           (opts    (if (or (null? extra) (null? (rest extra))) {} (first (rest extra))))
+           (timeout (get opts :timeout default-timeout))
+           (id      (cell-get conn :next-id))
+           (msg     {:id id :method method :params params}))
+      (cell-set! conn :next-id (+ id 1))
+      (ws/send (:ws conn)
+               {:json (if (:session-id target)
+                        (assoc msg :sessionId (:session-id target))
+                        msg)})
+      (let ((resp (recv-response conn id (+ (time-ms) timeout))))
+        (if (:error resp)
+          (error (format "cdp/send: ~a failed — ~a (code ~a)"
+                         method
+                         (get (:error resp) :message)
+                         (get (:error resp) :code)))
+          (:result resp)))))
+
+  (define (cdp/version conn)
+    "Return browser version info: :product, :revision, :userAgent, :jsVersion, :protocolVersion."
+    (cdp/send conn "Browser.getVersion"))
+
+  (define (cdp/targets conn)
+    "List the browser's targets (pages, workers, extensions) as maps with :targetId, :type, :url, :title."
+    (:targetInfos (cdp/send conn "Target.getTargets")))
+
+  (define (cdp/new-target! conn url)
+    "Create a new page target navigated to url and return its target id."
+    (:targetId (cdp/send conn "Target.createTarget" {:url url})))
+
+  (define (cdp/attach! conn target-id)
+    "Attach to a target (flat protocol) and return a session map. Pass the session to cdp/send / cdp/wait-event to address commands to that target."
+    (let ((sid (:sessionId (cdp/send conn "Target.attachToTarget"
+                                     {:targetId target-id :flatten #t}))))
+      {:conn conn :session-id sid :target-id target-id}))
+
+  (define (cdp/detach! session)
+    "Detach a session created by cdp/attach!."
+    (cdp/send (:conn session) "Target.detachFromTarget"
+              {:sessionId (:session-id session)})
+    nil)
+
+  ;; ---------------------------------------------------------------- events
+
+  (define (event-matches? msg sid method pred)
+    (and (= (:method msg) method)
+         (or (nil? sid) (= sid (:sessionId msg)))
+         (or (nil? pred) (pred msg))))
+
+  (define (cdp/on! target method handler)
+    "Register a handler called with each matching event map as it arrives, and return a handler id for cdp/off!. Events are only received while a cdp/send, cdp/wait-event, or cdp/pump is pumping the connection. Scoped to the session when `target` is one, otherwise connection-wide. Handlers may call cdp/send themselves."
+    (let* ((conn (conn-of target))
+           (id   (cell-get conn :next-handler-id)))
+      (cell-set! conn :next-handler-id (+ id 1))
+      (cell-set! conn :handlers
+                 (append (cell-get conn :handlers)
+                         (list {:id id :sid (:session-id target)
+                                :method method :fn handler})))
+      id))
+
+  (define (cdp/off! target handler-id)
+    "Remove an event handler registered by cdp/on!, by its returned id."
+    (let ((conn (conn-of target)))
+      (cell-set! conn :handlers
+                 (filter (fn (h) (not (= (:id h) handler-id)))
+                         (cell-get conn :handlers)))
+      nil))
+
+  (define (cdp/pump target duration-ms)
+    "Receive and dispatch events for up to duration-ms without sending anything — use it to let cdp/on! handlers run while otherwise idle."
+    (let ((conn     (conn-of target))
+          (deadline (+ (time-ms) duration-ms)))
+      (let loop ()
+        (let ((remaining (- deadline (time-ms))))
+          (when (> remaining 0)
+            (when (= :got (pump-once conn remaining))
+              (loop)))))
+      nil))
+
+  (define (cdp/events target)
+    "Return the buffered events for this connection (or, for a session, only that session's), oldest first."
+    (let ((all (cell-get (conn-of target) :events))
+          (sid (:session-id target)))
+      (if (nil? sid)
+        all
+        (filter (fn (m) (= sid (:sessionId m))) all))))
+
+  (define (cdp/clear-events! target . method-rest)
+    "Drop buffered events — all of them, or only a given method name. Scoped to the session when `target` is one."
+    (let ((conn   (conn-of target))
+          (sid    (:session-id target))
+          (method (if (null? method-rest) nil (first method-rest))))
+      (cell-set! conn :events
+                 (filter (fn (m)
+                           (not (and (or (nil? sid) (= sid (:sessionId m)))
+                                     (or (nil? method) (= method (:method m))))))
+                         (cell-get conn :events)))
+      nil))
+
+  (define (take-buffered-event! conn sid method pred)
+    (let loop ((before (list)) (remaining (cell-get conn :events)))
+      (cond ((null? remaining) nil)
+            ((event-matches? (first remaining) sid method pred)
+             (cell-set! conn :events (append before (rest remaining)))
+             (first remaining))
+            (else (loop (append before (list (first remaining))) (rest remaining))))))
+
+  (define (cdp/wait-event target method . opts-rest)
+    "Wait for an event, consuming it from the buffer, and return the event map. Checks already-buffered events first. Options: :timeout ms (default 30000), :pred (event map -> bool). Scoped to the session when `target` is one."
+    (let* ((conn     (conn-of target))
+           (sid      (:session-id target))
+           (opts     (if (null? opts-rest) {} (first opts-rest)))
+           (pred     (get opts :pred))
+           (deadline (+ (time-ms) (get opts :timeout default-timeout))))
+      (let loop ()
+        (let ((buffered (take-buffered-event! conn sid method pred)))
+          (if buffered
+            buffered
+            (let ((remaining (- deadline (time-ms))))
+              (when (<= remaining 0)
+                (error (format "cdp/wait-event: timed out waiting for ~a" method)))
+              (let ((msg (pump-once conn remaining)))
+                (when (nil? msg)
+                  (error "cdp/wait-event: connection closed"))
+                ;; :timeout falls through to the deadline check; a stray
+                ;; response (no waiting sender) is dropped.
+                (loop)))))))))

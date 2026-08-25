@@ -1,0 +1,123 @@
+;; Tests for sema-cdp — run with: sema tests.sema
+;; Live tests launch a headless browser; they are skipped when none is installed.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Shared browser for the live tests — launched once, closed by the last test.
+(define b nil)
+(define sess nil)
+
+;; Pure tests — run even without a browser installed.
+
+(define (candidates-well-formed)
+  (let ((cands (cdp/browser-candidates)))
+    (test/assert-true (> (count cands) 0))
+    (test/assert-equal 0 (count (filter (fn (c) (not (string? c))) cands)))))
+
+(define (candidates-include-windows-roots)
+  ;; Seed the Windows env vars in a subprocess and check the composed paths;
+  ;; an unset var (PROGRAMFILES(X86)) must contribute nothing.
+  (let* ((script (format "~a/sema-cdp-candtest-~a.sema" (sys/temp-dir) (time-ms)))
+         (_      (file/write script
+                   "(import \"sema-cdp\")\n(println (string/join (cdp/browser-candidates) \"\\n\"))"))
+         (pid    (proc/spawn ["sema" script]
+                             {:env {"PROGRAMFILES" "C:/PF" "LOCALAPPDATA" "C:/LAD"}})))
+    (proc/wait pid)
+    (let ((out (proc/read-stdout pid)))
+      (file/delete script)
+      (test/assert-contains out "C:/PF/Google/Chrome/Application/chrome.exe")
+      (test/assert-contains out "C:/LAD/Microsoft/Edge/Application/msedge.exe")
+      (test/assert-contains out "C:/PF/BraveSoftware/Brave-Browser/Application/brave.exe")
+      (test/assert-false (string/contains? out "nil")))))
+
+(define (launch-and-list-targets)
+  (set! b (cdp/launch))
+  (test/assert-true (> (count (cdp/targets b)) 0)))
+
+(define (attach-and-evaluate)
+  (set! sess (cdp/attach! b (cdp/new-target! b "about:blank")))
+  (cdp/send sess "Page.enable")
+  (let ((r (cdp/send sess "Runtime.evaluate" {:expression "6 * 7" :returnByValue #t})))
+    (test/assert-equal 42 (:value (:result r)))))
+
+(define (navigate-fires-load-event)
+  (cdp/send sess "Page.navigate" {:url "data:text/html,<h1>cdp</h1>"})
+  (let ((ev (cdp/wait-event sess "Page.loadEventFired" {:timeout 15000})))
+    (test/assert-equal "Page.loadEventFired" (:method ev))))
+
+(define (protocol-error-raises)
+  (test/assert-throws (fn () (cdp/send sess "No.SuchMethod"))))
+
+(define (send-timeout-raises)
+  ;; An event subscription never gets a response for a made-up wait.
+  (test/assert-throws
+    (fn () (cdp/wait-event sess "Never.Happens" {:timeout 300}))))
+
+(define (handlers-fire-and-events-buffer)
+  (let ((seen (mutable-cell/new 0)))
+    (cdp/on! sess "Page.loadEventFired"
+             (fn (ev) (mutable-cell/set! seen (+ (mutable-cell/get seen) 1))))
+    (cdp/send sess "Page.navigate" {:url "data:text/html,<p>again</p>"})
+    (cdp/wait-event sess "Page.loadEventFired" {:timeout 15000})
+    (test/assert-equal 1 (mutable-cell/get seen))))
+
+(define (clear-events-empties-buffer)
+  (cdp/clear-events! sess)
+  (test/assert-equal 0 (count (cdp/events sess))))
+
+(define (version-reports-product)
+  (test/assert-contains (:product (cdp/version b)) "/"))
+
+(define (off-removes-handler)
+  (let* ((hits (mutable-cell/new 0))
+         (hid  (cdp/on! sess "Page.loadEventFired"
+                        (fn (ev) (mutable-cell/set! hits (+ (mutable-cell/get hits) 1))))))
+    (cdp/send sess "Page.navigate" {:url "data:text/html,<p>1</p>"})
+    (cdp/wait-event sess "Page.loadEventFired" {:timeout 15000})
+    (cdp/off! sess hid)
+    (cdp/send sess "Page.navigate" {:url "data:text/html,<p>2</p>"})
+    (cdp/wait-event sess "Page.loadEventFired" {:timeout 15000})
+    (test/assert-equal 1 (mutable-cell/get hits))))
+
+(define (pump-drives-handlers)
+  ;; Fire an event via a command, then receive it with cdp/pump alone.
+  (let* ((hits (mutable-cell/new 0))
+         (hid  (cdp/on! sess "Page.frameStoppedLoading"
+                        (fn (ev) (mutable-cell/set! hits (+ (mutable-cell/get hits) 1))))))
+    (cdp/send sess "Page.navigate" {:url "data:text/html,<p>pump</p>"})
+    (cdp/pump sess 2000)
+    (cdp/off! sess hid)
+    (test/assert-true (>= (mutable-cell/get hits) 1))))
+
+(define (detached-session-rejects-commands)
+  (let ((s2 (cdp/attach! b (cdp/new-target! b "about:blank"))))
+    (cdp/detach! s2)
+    (test/assert-throws
+      (fn () (cdp/send s2 "Runtime.evaluate" {:expression "1"} {:timeout 3000})))))
+
+(define (close-shuts-down)
+  (cdp/close! b)
+  (test/assert-true #t))
+
+(define live-tests
+  (if (nil? (cdp/find-chrome))
+    (begin
+      (println "skipping live tests (no Chrome-compatible browser found — set SEMA_CHROME)")
+      (list))
+    (list launch-and-list-targets
+          attach-and-evaluate
+          navigate-fires-load-event
+          protocol-error-raises
+          send-timeout-raises
+          handlers-fire-and-events-buffer
+          clear-events-empties-buffer
+          version-reports-product
+          off-removes-handler
+          pump-drives-handlers
+          detached-session-rejects-commands
+          close-shuts-down)))
+
+(apply test/run! (append (list candidates-well-formed
+                               candidates-include-windows-roots)
+                         live-tests))

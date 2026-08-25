@@ -1,0 +1,699 @@
+;; Tests for sema-browser — run with: sema tests.sema
+;; Live tests launch a headless browser; they are skipped when none is installed.
+
+(import "./package.sema")
+(import "sema-cdp")
+(import "sema-test")
+
+;; One browser + page shared across the suite, closed by the last test. Pages
+;; are data: URLs plus a local HTTP server the suite spawns itself (cookies,
+;; history, and network tracking need a real origin) — no external network.
+(define b nil)
+(define pg nil)
+(define server-proc nil)
+(define server-origin nil)
+
+(define server-script
+  (string/join
+    ["(define (with-cookie resp)"
+     "  (assoc resp :headers (assoc (:headers resp) \"set-cookie\" \"sid=abc123; Path=/\")))"
+     "(http/serve"
+     "  (http/router"
+     "    [[:get \"/\" (fn (req) (with-cookie (http/html \"<title>Home</title><a id=go href=/two>two</a>\")))]"
+     "     [:get \"/two\" (fn (req) (http/html \"<title>Two</title><h2>second page</h2>\"))]"
+     "     [:get \"/form\" (fn (req) (http/html \"<title>InnerForm</title><h3>inner</h3><input id=fi><button id=fb>FGo</button><div id=fo></div>\"))]"
+     "     [:get \"/frame\" (fn (req) (http/html \"<title>Framed</title><h1>outer</h1><iframe name=inner src=/form width=400 height=200></iframe>\"))]"
+     "     [:get \"/api/data\" (fn (req) (http/ok {:ok #t}))]"
+     "     [:get \"/api/secret\" (fn (req) (http/ok {:secret \"real\"}))]"
+     "     [:get \"/protected\" (fn (req)"
+     "       (if (= (get (:headers req) \"authorization\")"
+     "              (format \"Basic ~a\" (base64/encode \"au:apw\")))"
+     "         (http/html \"<title>Secret</title><p id=sec>granted</p>\")"
+     "         {:status 401"
+     "          :headers (assoc {} \"www-authenticate\" \"Basic realm=test\")"
+     "          :body \"denied\"}))]"
+     "     [:ws \"/ws\" (fn (conn) (let ((m ((:recv conn)))) (when m ((:send conn) (format \"echo:~a\" m)))))]"
+     "     [:get \"/late\" (fn (req) (http/html \"<title>Late</title><script>window.__done=false; setTimeout(() => fetch('/api/data').then(() => { window.__done = true }), 300)</script>ready\"))]"
+     "     [:get \"/init-check\" (fn (req) (http/html \"<title>Init</title><div id=seen></div><script>document.getElementById('seen').innerText = window.__init || 'missing'</script>\"))]"
+     "     [:get \"/download\" (fn (req) (assoc (http/text \"downloaded-content-123\")"
+     "                                          :headers (assoc {} \"content-type\" \"application/octet-stream\""
+     "                                                             \"content-disposition\" \"attachment; filename=sema-dl.txt\")))]])"
+     "  {:port 0 :host \"127.0.0.1\""
+     "   :on-listen (fn (info) (file/write (last (sys/args)) (format \"~a\" (:port info))))})"]
+    "\n"))
+
+(define (start-server!)
+  (let* ((dir       (sys/temp-dir))
+         (script    (format "~a/sema-browser-test-server-~a.sema" dir (time-ms)))
+         (port-file (format "~a.port" script)))
+    (file/write script server-script)
+    (set! server-proc (proc/spawn ["sema" script "--" port-file]))
+    (let loop ((tries 0))
+      (cond ((and (file/exists? port-file) (> (string-length (string/trim (file/read port-file))) 0))
+             (set! server-origin (format "http://127.0.0.1:~a" (string/trim (file/read port-file)))))
+            ((> tries 100) (error "tests: local server did not start"))
+            (else (sleep 100) (loop (+ tries 1)))))))
+
+(define form-page
+  (string/join
+    ["data:text/html,<title>Suite</title>"
+     "<h1>Sema</h1>"
+     "<input id=name>"
+     "<select id=lang><option value=a>A</option><option value=b>B</option></select>"
+     "<button id=go onclick=\"document.getElementById('out').innerText="
+     "'clicked:'+document.getElementById('name').value\">Go</button>"
+     "<div id=out></div>"
+     "<script>setTimeout(() => {"
+     "const d = document.createElement('div');"
+     "d.id = 'late'; d.innerText = 'late';"
+     "document.body.appendChild(d); }, 400)</script>"]
+    ""))
+
+(define (launch-and-open-page)
+  (start-server!)
+  (set! b (browser/launch))
+  (set! pg (browser/page b))
+  (page/goto pg form-page)
+  (test/assert-equal "Suite" (page/title pg)))
+
+(define (reads-text-and-url)
+  (test/assert-equal "Sema" (page/text pg "h1"))
+  (test/assert-true (string/starts-with? (page/url pg) "data:"))
+  (test/assert-contains (page/html pg) "id=\"out\""))
+
+(define (evaluates-js)
+  (test/assert-equal 3 (page/eval pg "1 + 2"))
+  (test/assert-throws (fn () (page/eval pg "throw new Error('boom')"))))
+
+(define (fills-and-clicks)
+  (page/fill pg "#name" "world")
+  (page/click pg "text=Go")
+  (test/assert-equal "clicked:world" (page/text pg "#out")))
+
+(define (refills-replacing-content)
+  (page/fill pg "#name" "again")
+  (page/click pg "#go")
+  (test/assert-equal "clicked:again" (page/text pg "#out")))
+
+(define (selects-an-option)
+  (page/select pg "#lang" "b")
+  (test/assert-equal "b" (page/eval pg "document.getElementById('lang').value")))
+
+(define (reads-attributes)
+  (test/assert-equal "name" (page/attr pg "input" "id"))
+  (test/assert-equal nil (page/attr pg "input" "data-none")))
+
+(define (waits-for-late-element)
+  ;; #late is appended by a 400ms timeout — auto-wait must ride it out.
+  (test/assert-equal "late" (page/text pg "#late" {:timeout 5000})))
+
+(define (missing-selector-times-out)
+  (test/assert-throws (fn () (page/click pg "#nope" {:timeout 400}))))
+
+(define (presses-carry-real-keycodes)
+  ;; Pages reading event.keyCode must see the right value (CDP sends it as
+  ;; windowsVirtualKeyCode), and Enter must submit a form.
+  (page/goto pg (string/join
+                  ["data:text/html,<form onsubmit=\"event.preventDefault();"
+                   "document.getElementById('s').innerText='sent'\">"
+                   "<input id=k onkeydown=\"document.getElementById('c').innerText"
+                   "=event.key+':'+event.keyCode\"></form><div id=s></div><div id=c></div>"]
+                  ""))
+  (page/press pg "#k" "Enter")
+  (test/assert-equal "Enter:13" (page/text pg "#c"))
+  (test/assert-equal "sent" (page/text pg "#s"))
+  (page/press pg "#k" "x")
+  (test/assert-equal "x:88" (page/text pg "#c"))
+  (page/goto pg form-page))
+
+(define (same-document-goto-returns)
+  ;; "#anchor" navigation fires no load event — goto must not wait for one.
+  (let ((t0 (time-ms)))
+    (page/goto pg (format "~a#x" (page/url pg)))
+    (test/assert-true (< (- (time-ms) t0) 3000))))
+
+(define (failed-navigation-raises)
+  (test/assert-throws
+    (fn () (page/goto pg "https://not-a-real-host.invalid/"))))
+
+(define (fills-unicode-and-contenteditable)
+  (page/goto pg "data:text/html;charset=utf-8,<input id=u><div id=ce contenteditable>old</div>")
+  (page/fill pg "#u" "smørbrød 🦀 \"quoted\"")
+  (test/assert-equal "smørbrød 🦀 \"quoted\""
+                     (page/eval pg "document.getElementById('u').value"))
+  (page/fill pg "#ce" "replaced")
+  (test/assert-equal "replaced" (page/text pg "#ce"))
+  (page/goto pg form-page))
+
+(define (clicks-below-the-fold)
+  ;; Click must scroll the element into view and use viewport coordinates.
+  (page/goto pg "data:text/html,<div style=height:5000px></div><button onclick=\"this.innerText='hit'\">Deep</button>")
+  (page/click pg "text=Deep")
+  (test/assert-equal "hit" (page/text pg "button"))
+  (page/goto pg form-page))
+
+(define (full-page-screenshot-larger)
+  (page/goto pg "data:text/html,<div style='height:4000px;background:linear-gradient(red,blue)'>x</div>")
+  (test/assert-true (> (bytevector-length (page/screenshot pg {:full-page #t}))
+                       (bytevector-length (page/screenshot pg))))
+  (page/goto pg form-page))
+
+(define (second-page-is-isolated)
+  (let ((pg2 (browser/page b)))
+    (page/goto pg2 "data:text/html,<title>Two</title><b>second</b>")
+    (test/assert-equal "Two" (page/title pg2))
+    (test/assert-equal "Suite" (page/title pg))
+    (page/close! pg2)))
+
+(define (xpath-selectors-work)
+  (test/assert-equal "Sema" (page/text pg "xpath=//h1")))
+
+(define (screenshots-png-bytes)
+  (let ((bytes (page/screenshot pg)))
+    (test/assert-true (> (bytevector-length bytes) 1000))))
+
+(define (snapshot-lists-refs)
+  (let ((snap (page/snapshot pg)))
+    (test/assert-contains snap "button \"Go\"")
+    (test/assert-contains snap "[ref=e")))
+
+(define (ref-actions-round-trip)
+  (let* ((snap (page/snapshot pg))
+         (input-ref  (first (:groups (regex/match "textbox \\[ref=(e[0-9]+)\\]" snap))))
+         (button-ref (first (:groups (regex/match "button \"Go\" \\[ref=(e[0-9]+)\\]" snap)))))
+    (page/fill-ref pg input-ref "viaref")
+    (page/click-ref pg button-ref)
+    (test/assert-equal "clicked:viaref" (page/text pg "#out"))))
+
+(define (raw-cdp-escape-hatch)
+  ;; The page doubles as a cdp session for anything the wrapper doesn't cover.
+  (let ((r (cdp/send pg "Runtime.evaluate" {:expression "40 + 2" :returnByValue #t})))
+    (test/assert-equal 42 (:value (:result r)))))
+
+(define (with-page-closes-on-error)
+  (test/assert-throws
+    (fn () (browser/with-page (fn (p) (error "inner failure")))))
+  (test/assert-equal "ok"
+    (browser/with-page (fn (p)
+      (page/goto p "data:text/html,<b>x</b>")
+      "ok"))))
+
+(define (counts-and-texts)
+  (page/goto pg "data:text/html,<ul><li>a</li><li>b</li><li>c</li></ul>")
+  (test/assert-equal 3 (page/count pg "li"))
+  (test/assert-equal (list "a" "b" "c") (page/texts pg "li"))
+  (test/assert-true (page/exists? pg "li"))
+  (test/assert-false (page/exists? pg "table"))
+  (page/goto pg form-page))
+
+(define (mouse-verbs-work)
+  (page/goto pg (string/join
+                  ["data:text/html,<div id=d ondblclick=\"this.innerText='dbl'\""
+                   " oncontextmenu=\"event.preventDefault();this.dataset.ctx='1'\">t</div>"
+                   "<p id=h onmouseover=\"this.innerText='hovered'\">h</p>"]
+                  ""))
+  (page/dblclick pg "#d")
+  (test/assert-equal "dbl" (page/text pg "#d"))
+  (page/click pg "#d" {:button :right})
+  (test/assert-equal "1" (page/attr pg "#d" "data-ctx"))
+  (page/hover pg "#h")
+  (test/assert-equal "hovered" (page/text pg "#h"))
+  (page/goto pg form-page))
+
+(define (type-and-chords)
+  (page/goto pg "data:text/html,<input id=t oninput=\"this.dataset.n=(+this.dataset.n||0)+1\"><div id=m></div>")
+  (page/type pg "#t" "abc")
+  (test/assert-equal "abc" (page/eval pg "document.getElementById('t').value"))
+  (test/assert-equal 3 (page/eval pg "+document.getElementById('t').dataset.n"))
+  (page/eval pg "document.getElementById('t').addEventListener('keydown', e => { if (e.ctrlKey) document.getElementById('m').innerText = 'ctrl+' + e.key })")
+  (page/press pg "#t" "Control+a")
+  (test/assert-equal "ctrl+a" (page/text pg "#m"))
+  (page/goto pg form-page))
+
+(define (check-uncheck-upload)
+  (page/goto pg "data:text/html,<input type=checkbox id=c><input type=file id=up onchange=\"this.dataset.f=this.files[0].name\">")
+  (page/check pg "#c")
+  (test/assert-true (page/eval pg "document.getElementById('c').checked"))
+  (page/check pg "#c")   ; idempotent
+  (test/assert-true (page/eval pg "document.getElementById('c').checked"))
+  (page/uncheck pg "#c")
+  (test/assert-false (page/eval pg "document.getElementById('c').checked"))
+  (let ((f (format "~a/sema-browser-upload-~a.txt" (sys/temp-dir) (time-ms))))
+    (file/write f "content")
+    (page/upload pg "#up" f)
+    (test/assert-contains (page/attr pg "#up" "data-f") "sema-browser-upload"))
+  (page/goto pg form-page))
+
+(define (content-viewport-user-agent)
+  (page/set-content pg "<title>SetC</title><b>injected</b>")
+  (test/assert-equal "injected" (page/text pg "b"))
+  (page/set-viewport! pg 500 400)
+  (test/assert-equal 500 (page/eval pg "innerWidth"))
+  (page/set-user-agent! pg "SemaBot/1.0")
+  (page/goto pg server-origin)
+  (test/assert-equal "SemaBot/1.0" (page/eval pg "navigator.userAgent"))
+  (page/goto pg form-page))
+
+(define (cookies-round-trip)
+  (page/goto pg server-origin)
+  (let ((sid (first (filter (fn (c) (= "sid" (:name c))) (page/cookies pg)))))
+    (test/assert-equal "abc123" (:value sid)))
+  (page/set-cookie! pg {:name "extra" :value "42"})
+  (test/assert-contains (page/eval pg "document.cookie") "extra=42")
+  (page/clear-cookies! pg)
+  (test/assert-equal 0 (count (page/cookies pg)))
+  (page/goto pg form-page))
+
+(define (history-navigation)
+  (page/goto pg server-origin)
+  (page/click pg "#go")
+  (page/wait-for pg "h2")
+  (test/assert-equal "Two" (page/title pg))
+  (page/back pg)
+  (test/assert-equal "Home" (page/title pg))
+  (page/forward pg)
+  (test/assert-equal "Two" (page/title pg))
+  (page/reload pg)
+  (test/assert-equal "second page" (page/text pg "h2"))
+  (page/goto pg form-page))
+
+(define (network-tracking)
+  (page/track-network! pg)
+  (page/goto pg server-origin)
+  (page/eval pg "fetch('/api/data')")
+  (let ((resp (page/wait-for-response pg "/api/data" {:timeout 10000})))
+    (test/assert-equal 200 (:status resp)))
+  (test/assert-true (> (count (page/requests pg)) 0))
+  (page/goto pg form-page))
+
+(define (frames-and-frame-eval)
+  (page/goto pg (format "~a/frame" server-origin))
+  (let* ((frames (page/frames pg))
+         (child  (first (filter (fn (f) (:parent f)) frames))))
+    (test/assert-equal 2 (count frames))
+    (test/assert-equal "inner"
+                       (page/eval-in-frame pg (:id child)
+                                           "document.querySelector('h3').innerText")))
+  (page/goto pg form-page))
+
+(define (frame-scoped-actions)
+  ;; A frame handle scopes selectors, actions, and snapshots to that frame,
+  ;; with clicks landing in main-viewport coordinates.
+  (page/goto pg (format "~a/frame" server-origin))
+  (let ((fr (page/frame pg "inner")))
+    (test/assert-equal "inner" (page/text fr "h3"))
+    (test/assert-false (page/exists? fr "h1"))          ; outer content invisible
+    (page/eval fr "document.getElementById('fb').onclick = () => { document.getElementById('fo').innerText = 'frame:' + document.getElementById('fi').value }")
+    (page/fill fr "#fi" "hello")
+    (page/click fr "#fb")
+    (test/assert-equal "frame:hello" (page/text fr "#fo"))
+    (page/press fr "#fi" "Backspace")
+    (test/assert-equal "hell" (page/eval fr "document.getElementById('fi').value"))
+    (let ((snap (page/snapshot fr)))
+      (test/assert-contains snap "button \"FGo\"")))
+  (test/assert-throws (fn () (page/frame pg "no-such-frame")))
+  (page/goto pg form-page))
+
+(define (interception-blocks-and-restores)
+  (page/goto pg server-origin)
+  (let ((blk (page/block! pg ["/api/secret"])))
+    (test/assert-equal "blocked"
+      (page/eval pg "fetch('/api/secret').then(r => 'got').catch(e => 'blocked')"))
+    (test/assert-equal "got"
+      (page/eval pg "fetch('/api/data').then(r => 'got').catch(e => 'blocked')"))
+    (page/stop-intercept! pg blk))
+  (test/assert-equal "got"
+    (page/eval pg "fetch('/api/secret').then(r => 'got').catch(e => 'blocked')"))
+  (page/goto pg form-page))
+
+(define (interception-fulfills-and-rewrites)
+  (page/goto pg server-origin)
+  (let ((mock (page/on-request! pg
+                (fn (req)
+                  (if (string/contains? (:url req) "/api/secret")
+                    {:fulfill {:status 200
+                               :headers {:content-type "application/json"}
+                               :body "{\"secret\":\"mocked\"}"}}
+                    :continue)))))
+    (test/assert-equal "mocked"
+      (page/eval pg "fetch('/api/secret').then(r => r.json()).then(j => j.secret)"))
+    (page/stop-intercept! pg mock))
+  (let ((rw (page/on-request! pg
+              (fn (req)
+                (if (string/contains? (:url req) "/api/secret")
+                  {:continue {:url (format "~a/api/data" server-origin)}}
+                  :continue)))))
+    (test/assert-true
+      (page/eval pg "fetch('/api/secret').then(r => r.json()).then(j => j.ok === true)"))
+    (page/stop-intercept! pg rw))
+  (page/goto pg form-page))
+
+(define (dialogs-auto-answered)
+  (let ((hid (page/on-dialog! pg :accept "an answer")))
+    (test/assert-equal "an answer" (page/eval pg "prompt('q?')"))
+    (test/assert-true (page/eval pg "confirm('sure?')"))
+    (cdp/off! pg hid)))
+
+(define (pdf-produces-bytes)
+  (test/assert-true (> (bytevector-length (page/pdf pg)) 1000)))
+
+(define (incognito-is-isolated)
+  (let ((ipg (browser/incognito-page b)))
+    (page/goto ipg "data:text/html,<i>x</i>")
+    (test/assert-equal 0 (count (page/cookies ipg)))
+    (page/close! ipg)))
+
+(define (reentrant-send-in-handler)
+  ;; A cdp/on! handler that itself sends commands must not swallow the
+  ;; outer command's response.
+  (let ((seen (mutable-cell/new nil)))
+    (let ((hid (cdp/on! pg "Page.loadEventFired"
+                        (fn (ev)
+                          (mutable-cell/set! seen
+                            (:value (:result (cdp/send pg "Runtime.evaluate"
+                                                       {:expression "'ok'" :returnByValue #t}))))))))
+      (page/goto pg form-page)
+      (cdp/off! pg hid)
+      (test/assert-equal "ok" (mutable-cell/get seen)))))
+
+(define (wait-for-function-polls)
+  (page/goto pg "data:text/html,<script>setTimeout(() => { window.__flag = 'ready' }, 300)</script>x")
+  (test/assert-equal "ready" (page/wait-for-function pg "window.__flag" {:timeout 5000}))
+  (test/assert-throws (fn () (page/wait-for-function pg "window.__never" {:timeout 300})))
+  (page/goto pg form-page))
+
+(define (wait-until-variants)
+  (page/goto pg (format "~a/late" server-origin) {:wait-until :domcontentloaded})
+  (test/assert-false (page/eval pg "window.__done"))
+  (page/goto pg (format "~a/late" server-origin) {:wait-until :networkidle})
+  (test/assert-true (page/eval pg "window.__done"))
+  (page/goto pg form-page))
+
+(define (console-capture)
+  (page/track-console! pg)
+  (page/clear-console! pg)
+  (page/eval pg "console.log('hello', 42)")
+  (page/eval pg "setTimeout(() => { throw new Error('kaboom') }, 0)")
+  (sleep 300)
+  (page/eval pg "1")   ; pump so the async error event arrives
+  (let ((msgs (page/console pg)))
+    (test/assert-true (> (count (filter (fn (m) (= "hello 42" (:text m))) msgs)) 0))
+    (test/assert-true (> (count (filter (fn (m) (and (= "error" (:type m))
+                                                     (string/contains? (:text m) "kaboom")))
+                                        msgs))
+                         0)))
+  (page/clear-console! pg)
+  (test/assert-equal 0 (count (page/console pg))))
+
+(define (init-script-runs-first)
+  (page/add-init-script! pg "window.__init = 'early'")
+  (page/goto pg (format "~a/init-check" server-origin))
+  (test/assert-equal "early" (page/text pg "#seen"))
+  (page/goto pg form-page))
+
+(define (download-round-trip)
+  (let ((dldir (format "~a/sema-browser-dl-~a" (sys/temp-dir) (time-ms))))
+    (page/downloads-to! pg dldir)
+    (page/goto pg server-origin)
+    (page/eval pg "location.href = '/download'")
+    (let ((dl (page/wait-for-download pg {:timeout 15000})))
+      (test/assert-equal "sema-dl.txt" (:filename dl))
+      (test/assert-equal "downloaded-content-123" (file/read (:path dl))))
+    (proc/wait (proc/spawn ["rm" "-rf" dldir])))
+  (page/goto pg form-page))
+
+(define (scroll-and-drag)
+  (page/goto pg "data:text/html,<div style=height:5000px>tall</div>")
+  (page/scroll pg 0 800)
+  (page/wait-for-function pg "scrollY > 300" {:timeout 3000})
+  (page/goto pg (string/join
+                  ["data:text/html,<div id=a style='position:fixed;left:10px;top:10px;"
+                   "width:50px;height:50px'></div><div id=z style='position:fixed;"
+                   "left:300px;top:200px;width:50px;height:50px'></div>"
+                   "<script>window.__log=[];document.addEventListener('mousedown',e=>__log.push('down'));"
+                   "document.addEventListener('mouseup',e=>__log.push('up@'+Math.round(e.clientX)))</script>"]
+                  ""))
+  (page/drag pg "#a" "#z")
+  (test/assert-equal (list "down" "up@325") (page/eval pg "window.__log"))
+  (page/goto pg form-page))
+
+(define (geometry-and-element-shot)
+  (page/goto pg "data:text/html,<div id=box style='position:fixed;left:100px;top:50px;width:200px;height:80px;background:teal'></div>")
+  (let ((bb (page/bounding-box pg "#box")))
+    (test/assert-near 100.0 (:x bb) 1.0)
+    (test/assert-near 200.0 (:width bb) 1.0))
+  (test/assert-true (< (bytevector-length (page/screenshot pg {:selector "#box"}))
+                       (bytevector-length (page/screenshot pg))))
+  (page/goto pg form-page))
+
+(define (emulation-media-offline-geo-tz)
+  (page/set-media! pg {:color-scheme "dark"})
+  (test/assert-true (page/eval pg "matchMedia('(prefers-color-scheme: dark)').matches"))
+  (page/set-media! pg {})
+  (page/goto pg server-origin)
+  (page/set-offline! pg #t)
+  (test/assert-equal "offline"
+    (page/eval pg "fetch('/api/data').then(() => 'online').catch(() => 'offline')"))
+  (page/set-offline! pg #f)
+  (test/assert-equal "online"
+    (page/eval pg "fetch('/api/data').then(() => 'online').catch(() => 'offline')"))
+  (page/set-geolocation! pg 59.9139 10.7522)
+  (test/assert-equal 59.9139
+    (page/eval pg "new Promise(res => navigator.geolocation.getCurrentPosition(p => res(p.coords.latitude)))"))
+  (page/set-timezone! pg "America/New_York")
+  (test/assert-equal "America/New_York"
+    (page/eval pg "Intl.DateTimeFormat().resolvedOptions().timeZone"))
+  (page/goto pg form-page))
+
+(define (websocket-frames-recorded)
+  (page/track-network! pg)
+  (page/goto pg server-origin)
+  (page/eval pg (format "window.__ws = false; const w = new WebSocket('~a/ws'); w.onopen = () => w.send('ping'); w.onmessage = m => { window.__ws = true }"
+                        (string/replace server-origin "http:" "ws:")))
+  (page/wait-for-function pg "window.__ws" {:timeout 5000})
+  (let ((frames (page/websocket-frames pg)))
+    (test/assert-true (> (count (filter (fn (f) (and (= :sent (:direction f))
+                                                     (= "ping" (:payload f))))
+                                        frames))
+                         0))
+    (test/assert-true (> (count (filter (fn (f) (and (= :received (:direction f))
+                                                     (= "echo:ping" (:payload f))))
+                                        frames))
+                         0)))
+  (page/goto pg form-page))
+
+(define (cpu-throttle-slows-js)
+  (let ((busy "(() => { let x = 0; for (let i = 0; i < 3e6; i++) x += i; return x })()"))
+    (page/set-cpu-throttle! pg 1)
+    (let ((t1 (time/ms (fn () (page/eval pg busy)))))
+      (page/set-cpu-throttle! pg 6)
+      (let ((t6 (time/ms (fn () (page/eval pg busy)))))
+        (page/set-cpu-throttle! pg 1)
+        (test/assert-true (> t6 t1))))))
+
+(define (js-coverage-reports-unused)
+  (page/start-js-coverage! pg)
+  (page/goto pg "data:text/html,<script>function used(){ return 1 } function unused(){ return 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } used()</script>ok")
+  (let ((cov (filter (fn (s) (string/starts-with? (:url s) "data:"))
+                     (page/stop-js-coverage pg))))
+    (test/assert-equal 1 (count cov))
+    (test/assert-true (> (:total-bytes (first cov)) 0))
+    (test/assert-true (< (:used-bytes (first cov)) (:total-bytes (first cov)))))
+  (page/goto pg form-page))
+
+(define (clipboard-round-trip)
+  (page/goto pg server-origin)   ; clipboard needs a secure context (localhost)
+  (page/clipboard-write! pg "clip-æøå")
+  (test/assert-equal "clip-æøå" (page/clipboard-read pg))
+  (page/goto pg form-page))
+
+(define (select-multi-and-label)
+  (page/goto pg "data:text/html,<select id=s multiple><option value=a>Alpha</option><option value=b>Beta</option><option value=c>Gamma</option></select><select id=one><option value=x>Ex</option><option value=y>Why</option></select>")
+  (page/select pg "#s" ["a" "c"])
+  (test/assert-equal (list "a" "c")
+    (page/eval pg "[...document.getElementById('s').selectedOptions].map(o => o.value)"))
+  (page/select pg "#one" {:label "Why"})
+  (test/assert-equal "y" (page/eval pg "document.getElementById('one').value"))
+  (page/goto pg form-page))
+
+(define (device-emulation)
+  (test/assert-throws (fn () (page/emulate-device! pg "Nokia 3310")))
+  (test/assert-true (> (count (browser/devices)) 3))
+  (page/emulate-device! pg "iPhone 14")
+  (page/goto pg server-origin)
+  (test/assert-equal 390 (page/eval pg "screen.width"))
+  (test/assert-true (page/eval pg "navigator.userAgent.includes('iPhone')"))
+  (page/set-viewport! pg 800 600)
+  (page/goto pg form-page))
+
+(define (context-pages-share-cookies)
+  (let* ((ctx1 (browser/new-context! b))
+         (pa   (browser/context-page b ctx1))
+         (pb   (browser/context-page b ctx1)))
+    (page/goto pa server-origin)
+    (page/set-cookie! pa {:name "shared" :value "1"})
+    (page/goto pb server-origin)
+    (test/assert-equal 1 (count (filter (fn (c) (= "shared" (:name c)))
+                                        (page/cookies pb))))
+    (let* ((ctx2 (browser/new-context! b))
+           (pc   (browser/context-page b ctx2)))
+      (page/goto pc server-origin)
+      (test/assert-equal 0 (count (filter (fn (c) (= "shared" (:name c)))
+                                          (page/cookies pc))))
+      (browser/dispose-context! b ctx2))
+    (browser/dispose-context! b ctx1)))
+
+(define (screencast-writes-frames)
+  (let* ((dir  (format "~a/sema-browser-cast-~a" (sys/temp-dir) (time-ms)))
+         (cast (page/start-screencast! pg dir)))
+    (page/goto pg server-origin)
+    (cdp/pump pg 1200)
+    (let ((frames (page/stop-screencast! pg cast)))
+      (test/assert-true (> (count frames) 0))
+      (test/assert-true (> (bytevector-length (file/read-bytes (first frames))) 1000)))
+    (proc/wait (proc/spawn ["rm" "-rf" dir])))
+  (page/goto pg form-page))
+
+(define (shadow-dom-piercing)
+  ;; CSS and text= reach through open shadow roots, including nested ones;
+  ;; actions inside shadow trees use the same code path as light-DOM ones.
+  ;; No "#" anywhere in the page source — a raw # ends a data: URL (fragment).
+  (page/goto pg (string/join
+                  ["data:text/html,<div id=host></div><div id=out></div>"
+                   "<script>"
+                   "const r = document.getElementById('host').attachShadow({mode:'open'});"
+                   "r.innerHTML = '<input id=si><button id=sb>ShadowGo</button><div id=ih></div>';"
+                   "r.getElementById('sb').onclick = () =>"
+                   " document.getElementById('out').innerText = 'shadow:' + r.getElementById('si').value;"
+                   "const r2 = r.getElementById('ih').attachShadow({mode:'open'});"
+                   "r2.innerHTML = '<span class=deep>deep-text</span>';"
+                   "</script>"]
+                  ""))
+  (test/assert-equal 1 (page/count pg "input"))          ; input lives in the shadow root
+  (page/fill pg "#si" "sd")
+  (page/click pg "#sb")
+  (test/assert-equal "shadow:sd" (page/text pg "#out"))
+  (page/fill pg "#si" "sd2")
+  (page/click pg "text=ShadowGo")                        ; text= pierces too
+  (test/assert-equal "shadow:sd2" (page/text pg "#out"))
+  (test/assert-equal "deep-text" (page/text pg ".deep")) ; nested shadow root
+  (page/goto pg form-page))
+
+(define (http-auth-round-trip)
+  ;; Headless Chrome has no auth dialog: an unanswered challenge fails the
+  ;; navigation (ERR_INVALID_AUTH_CREDENTIALS). With page/authenticate! the
+  ;; protected content loads; wrong credentials fail promptly, not forever.
+  ;; Without a handler Chrome either fails the navigation or renders the 401
+  ;; body — both mean "not authenticated"; accept either.
+  (let ((unauth (try (begin (page/goto pg (format "~a/protected" server-origin))
+                            (page/text pg "body"))
+                     (catch e "denied"))))
+    (test/assert-contains unauth "denied"))
+  (let ((auth (page/authenticate! pg "au" "apw")))
+    (page/goto pg (format "~a/protected" server-origin))
+    (test/assert-equal "granted" (page/text pg "#sec"))
+    (page/stop-intercept! pg auth))
+  ;; Wrong credentials: the one guarantee is prompt failure, not a retry loop.
+  (let* ((bad (page/authenticate! pg "au" "wrong"))
+         (r   (try (begin (page/goto pg (format "~a/protected" server-origin)
+                                     {:timeout 15000})
+                          (page/text pg "body"))
+                   (catch e "denied"))))
+    (test/assert-contains r "denied")
+    (page/stop-intercept! pg bad))
+  (page/goto pg form-page))
+
+(define (response-body-readable)
+  (page/track-network! pg)
+  (page/goto pg server-origin)
+  ;; Stale buffered responses from earlier tests have released bodies —
+  ;; only the fresh fetch below may match.
+  (cdp/clear-events! pg "Network.responseReceived")
+  (page/eval pg "fetch('/api/data')")
+  (let ((resp (page/wait-for-response pg "/api/data" {:timeout 10000})))
+    (test/assert-contains (page/response-body pg (:request-id resp)) "ok")))
+
+(define (extended-key-map)
+  (page/goto pg "data:text/html,<input id=k onkeydown=\"document.getElementById('c').innerText=event.key+':'+event.keyCode\"><div id=c></div>")
+  (page/press pg "#k" "Home")
+  (test/assert-equal "Home:36" (page/text pg "#c"))
+  (page/press pg "#k" "F5")
+  (test/assert-equal "F5:116" (page/text pg "#c"))
+  (page/press pg "#k" "PageDown")
+  (test/assert-equal "PageDown:34" (page/text pg "#c"))
+  (page/fill pg "#k" "a")
+  (page/press pg "#k" "Space")
+  (test/assert-equal "a " (page/eval pg "document.getElementById('k').value"))
+  (page/goto pg form-page))
+
+(define (close-shuts-down)
+  (browser/close! b)
+  (when server-proc (proc/kill server-proc))
+  (test/assert-true #t))
+
+(define live-tests
+  (if (nil? (cdp/find-chrome))
+    (begin
+      (println "skipping live tests (no Chrome-compatible browser found — set SEMA_CHROME)")
+      (list))
+    (list launch-and-open-page
+          reads-text-and-url
+          evaluates-js
+          fills-and-clicks
+          refills-replacing-content
+          selects-an-option
+          reads-attributes
+          waits-for-late-element
+          missing-selector-times-out
+          presses-carry-real-keycodes
+          same-document-goto-returns
+          failed-navigation-raises
+          fills-unicode-and-contenteditable
+          clicks-below-the-fold
+          full-page-screenshot-larger
+          second-page-is-isolated
+          xpath-selectors-work
+          screenshots-png-bytes
+          snapshot-lists-refs
+          ref-actions-round-trip
+          raw-cdp-escape-hatch
+          with-page-closes-on-error
+          counts-and-texts
+          mouse-verbs-work
+          type-and-chords
+          check-uncheck-upload
+          content-viewport-user-agent
+          cookies-round-trip
+          history-navigation
+          network-tracking
+          frames-and-frame-eval
+          frame-scoped-actions
+          interception-blocks-and-restores
+          interception-fulfills-and-rewrites
+          dialogs-auto-answered
+          wait-for-function-polls
+          wait-until-variants
+          console-capture
+          init-script-runs-first
+          download-round-trip
+          scroll-and-drag
+          geometry-and-element-shot
+          emulation-media-offline-geo-tz
+          websocket-frames-recorded
+          cpu-throttle-slows-js
+          js-coverage-reports-unused
+          clipboard-round-trip
+          select-multi-and-label
+          device-emulation
+          context-pages-share-cookies
+          screencast-writes-frames
+          pdf-produces-bytes
+          incognito-is-isolated
+          reentrant-send-in-handler
+          shadow-dom-piercing
+          http-auth-round-trip
+          response-body-readable
+          extended-key-map
+          close-shuts-down)))
+
+(apply test/run! live-tests)
