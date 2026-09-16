@@ -18,8 +18,9 @@
 (define state {:next-id 1})
 
 ;; Create the log file on startup so a missing log path distinguishes "the
-;; agent never ran" from "the agent ran and logged nothing".
-(when log-path
+;; agent never ran" from "the agent ran and logged nothing". Append rather than
+;; overwrite: several agents in one test run share the path.
+(when (and log-path (not (file/exists? log-path)))
   (file/write log-path ""))
 
 (define (log! line)
@@ -41,6 +42,8 @@
        :error {:code code :message message}})))
 
 (define (send-notification! method params)
+  ;; Log outgoing notifications too, so tests can assert what the agent sent.
+  (log! (format "sent ~a" method))
   (write-out! (json/encode {:jsonrpc "2.0" :method method :params params})))
 
 (define (send-update! session-id update)
@@ -113,12 +116,22 @@
             (get-in msg [:result :outcome :optionId] "cancelled")))))))
 
 ;; Send a permission request without waiting for the answer — used to test the
-;; client's wait-request path.
+;; client's wait-request path. The response is picked up by the main loop.
 (define (ask-permission-nonblocking! session-id)
   (agent-request! "session/request_permission"
     {:sessionId session-id
      :toolCall {:toolCallId "call-2" :title "Non-blocking change"}
      :options (list {:optionId "allow" :name "Allow" :kind "allow_once"})}))
+
+;; A notification that is not session/update, with no sessionId. Progress-only
+;; notifications like this arrive outside a turn.
+(define (send-elicitation-complete!)
+  (send-notification! "elicitation/complete" {:elicitationId "elicit-1"}))
+
+;; The main loop logs a line for each response it reads, so tests can assert
+;; that the client answered a request exactly once.
+(define (log-response! msg)
+  (log! (format "response ~a" (:id msg))))
 
 ;; Ask the client to answer an fs request and return its result map, or
 ;; {:error msg} when the client reports an error. Reads the next stdin line,
@@ -188,7 +201,8 @@
           (send-update! session-id
             {:sessionUpdate "tool_call_update"
              :toolCallId "call-1"
-             :status "completed"}))))
+             :status "completed"})))
+      ((find-marker text "__ELICIT__") (send-elicitation-complete!)))
     (send-response! id {:stopReason "end_turn"})))
 
 (define (cancel-outcome! session-id)
@@ -274,6 +288,8 @@
       (begin
         (let ((msg (try (json/decode line) (catch e nil))))
           (when (map? msg)
+            (when (contains? msg :result)
+              (log-response! msg))
             (handle-message! msg)))
         (io/flush)
         (loop)))))

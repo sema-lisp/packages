@@ -36,6 +36,24 @@
       ((>= waited 2000) #f)
       (else (sleep 25) (loop (+ waited 25))))))
 
+;; Count log lines containing needle right now.
+(define (log-count needle)
+  (count (filter (fn (line) (string/contains? line needle)) (log-lines))))
+
+;; Poll until at least one log line contains needle, then return how many do.
+(define (log-wait-for needle)
+  (let loop ((waited 0))
+    (let ((n (log-count needle)))
+      (if (or (>= n 1) (>= waited 2000))
+        n
+        (begin
+          (sleep 25)
+          (loop (+ waited 25)))))))
+
+;; Give the agent time to log anything it was going to log.
+(define (log-settle)
+  (sleep 250))
+
 ;; ------------------------------------------------------------------ pure tests
 
 (define (error-object-shape)
@@ -177,6 +195,26 @@
                (acp/permission-response pub request {:cancelled #t}))})))
     (test/assert-equal "end_turn" (:stop-reason turn))))
 
+(define (request-subscription)
+  ;; acp/on-request! registers a persistent handler, so the turn needs no
+  ;; :on-request callback.
+  (let ((handler
+          (acp/on-request! pub
+            "session/request_permission"
+            (fn (request)
+              (acp/permission-response pub request {:option-id "allow"})))))
+    (let ((turn
+            (acp/prompt pub
+              "sess-fake-1"
+              "__PERMISSION_NONBLOCKING__ allow please")))
+      (test/assert-equal "end_turn" (:stop-reason turn)))
+    (acp/off-request! pub handler)
+    ;; The handler is gone: the next request is left in the queue and the turn
+    ;; finishes without an answer, which is what the delivery-one test relies on.
+    (let ((turn
+            (acp/prompt pub "sess-fake-1" "__PERMISSION_NONBLOCKING__ second")))
+      (test/assert-equal "end_turn" (:stop-reason turn)))))
+
 (define (wait-request-path)
   ;; A separate client proves acp/wait-request consumes an agent request after
   ;; a turn that left one pending (the fixture's non-blocking permission).
@@ -198,6 +236,57 @@
           "session/request_permission"
           {:timeout 200})))
     (acp/close! client)))
+
+(define (requests-are-delivered-once)
+  ;; Regression: a request that no handler consumed must not be delivered again
+  ;; by a later turn's :on-request, or the client would answer it twice.
+  (let ((client (new-fake-client)))
+    (acp/connect! client)
+    ;; Answer the first turn's request from its own callback: consumed once.
+    (let ((turn
+            (acp/prompt client
+              "sess-fake-1"
+              "__PERMISSION_NONBLOCKING__ first"
+              {:on-request (fn (request)
+                 (acp/respond client
+                   request
+                   {:outcome {:outcome "selected" :optionId "allow"}}))})))
+      (test/assert-equal "end_turn" (:stop-reason turn)))
+    (test/assert-true (>= (log-wait-for "response fake-") 1))
+    ;; The next turn's callback must not see the consumed request again. The
+    ;; log accumulates across the suite, so compare against a baseline.
+    (let* ((baseline (log-count "response fake-"))
+           (seen (mutable-cell/new 0))
+           (turn
+             (acp/prompt client
+               "sess-fake-1"
+               "second turn"
+               {:on-request (fn (request)
+                  (mutable-cell/set! seen (+ 1 (mutable-cell/get seen))))})))
+      (test/assert-equal "end_turn" (:stop-reason turn))
+      (test/assert-equal 0 (mutable-cell/get seen))
+      (log-settle)
+      (test/assert-equal baseline (log-count "response fake-")))
+    (acp/close! client)))
+
+(define (notification-handlers-see-every-kind)
+  ;; Regression: notifications that are not session/update reach handlers too,
+  ;; and are not buffered as session updates.
+  (let* ((methods (mutable-cell/new (list)))
+         (handler
+           (acp/on-update! pub
+             (fn (msg)
+               (mutable-cell/set! methods
+                 (append (mutable-cell/get methods) (list (:method msg))))))))
+    (acp/clear-updates! pub)
+    (let ((turn (acp/prompt pub "sess-fake-1" "__ELICIT__ please")))
+      (test/assert-equal "end_turn" (:stop-reason turn))
+      (test/assert-equal 1 (log-wait-for "elicitation/complete"))
+      (test/assert-true
+        (any (fn (m) (= m "elicitation/complete")) (mutable-cell/get methods)))
+      ;; Only the turn's three session/update chunks are buffered.
+      (test/assert-equal 3 (count (:updates turn))))
+    (acp/off-update! pub handler)))
 
 (define (slow-prompt-times-out)
   (test/assert-throws
@@ -327,12 +416,15 @@
   (fn () (wait-update-returns-buffered))
   (fn () (agent-request-permission))
   (fn () (cancel-permission-outcome))
+  (fn () (request-subscription))
   (fn () (slow-prompt-times-out))
   (fn () (bad-json-is-ignored))
   (fn () (fs-read-handler))
   (fn () (fs-write-handler))
   (fn () (session-methods))
   (fn () (wait-request-path))
+  (fn () (requests-are-delivered-once))
+  (fn () (notification-handlers-see-every-kind))
   (fn () (agent-death-fails-fast))
   (fn () (close-stops-the-agent)))
 

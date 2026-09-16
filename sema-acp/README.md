@@ -69,11 +69,17 @@ and buffers anything the caller has not consumed yet:
   that id. `acp/request`, `acp/prompt`, and the other request functions read
   while they wait, so responses, `session/update` notifications, and agent
   requests are all handled during a turn.
-- **notifications** (a `method`, no `id`) go to the update handlers and into the
-  update buffer. `session/update` is the one that carries streamed output.
+- **notifications** (a `method`, no `id`) go to the update handlers. The
+  `session/update` notification — the one that carries streamed output — is
+  additionally buffered for `acp/prompt`, `acp/updates`, and `acp/wait-update`.
 - **agent requests** (a `method` plus an `id`) go to the request handlers and
-  into the inbox. `session/request_permission`, `fs/read_text_file`, and
-  `fs/write_text_file` arrive this way.
+  into the request queue. `session/request_permission`, `fs/read_text_file`,
+  and `fs/write_text_file` arrive this way.
+
+Responses, agent requests, and updates are three separate queues. A request is
+delivered exactly once: to the matching `:on-request` callback or `acp/wait-request`
+whichever consumes it first, never twice, so a later turn cannot answer a
+request an earlier turn already handled.
 
 There is no background thread: reading happens inside whichever call is
 running. One Sema task should own the client at a time; competing readers would
@@ -105,6 +111,7 @@ messages, 1000 updates), which drop the oldest entries first.
 | `acp/set-model` | Switch the session model |
 | `acp/set-config-option` | Set a session configuration option |
 | `acp/on-update!` / `acp/off-update!` | Subscribe to notifications |
+| `acp/on-request!` / `acp/off-request!` | Subscribe to agent requests |
 | `acp/wait-update` | Wait for one notification |
 | `acp/wait-request` | Wait for one agent request |
 | `acp/updates` / `acp/clear-updates!` | Inspect or drop buffered updates |
@@ -208,7 +215,10 @@ Print chunks as the agent produces them:
 ```
 
 The same hooks work before the turn with `acp/on-update!`, which returns a
-handler id for `acp/off-update!`:
+handler id for `acp/off-update!`. Handlers see every incoming notification —
+`session/update` plus progress-only notifications such as
+`elicitation/complete`; a handler registered with `:session-id` sees only that
+session's `session/update` notifications.
 
 ```sema
 (define id (acp/on-update!
@@ -220,21 +230,41 @@ handler id for `acp/off-update!`:
 ### Permissions and file requests
 
 Agents ask before acting. `session/request_permission` is a normal agent
-request: it arrives in `:on-request`, `acp/wait-request`, or the request
-handlers, and gets answered with `acp/permission-response`:
+request: it arrives in `:on-request`, a handler registered with
+`acp/on-request!`, or `acp/wait-request`, and gets answered with
+`acp/permission-response`:
 
 ```sema
 (acp/prompt agent session "Refactor that function."
             {:on-request
              (fn (request)
                (when (= (:method request) "session/request_permission")
+                 ;; :options is a list of {:optionId :name :kind}; a real UI
+                 ;; shows them and returns the chosen one.
                  (acp/permission-response
                    agent request
-                   {:option-id (first-allow-option request)})))})
+                   {:option-id (get-in (first (:options (:params request)))
+                                [:optionId])})))})
 ```
 
 `:option-id` picks one of the request's `:options`; `{:cancelled #t}` reports a
 cancelled request. Exactly one of the two is required.
+
+For handlers that answer every turn, register once with `acp/on-request!`
+instead of passing `:on-request` to each prompt. Registering a method again
+replaces the earlier handler, so the client answers each request once:
+
+```sema
+(define id (acp/on-request!
+             agent "session/request_permission"
+             (fn (request) (acp/permission-response agent request {:option-id "allow"}))))
+
+(acp/off-request! agent id)
+```
+
+A request is delivered once. `:on-request`, `acp/on-request!` handlers, and
+`acp/wait-request` compete for it — whichever consumes it first — and an
+unanswered request stays queued rather than being handed to a later turn.
 
 `acp/respond` answers any request that is not covered by a helper, and
 `acp/error` builds the error object:

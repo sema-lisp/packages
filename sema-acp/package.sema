@@ -35,6 +35,8 @@
     acp/set-config-option
     acp/on-update!
     acp/off-update!
+    acp/on-request!
+    acp/off-request!
     acp/wait-update
     acp/wait-request
     acp/updates
@@ -100,12 +102,18 @@
   ;;   :next-id          next JSON-RPC request id
   ;;   :next-handler-id  next subscription id
   ;;   :buffer           partial stdout line (ACP frames on newlines)
-  ;;   :inbox            routed messages: responses and agent requests
+  ;;   :inbox            buffered responses, oldest first
+  ;;   :requests         buffered agent requests, oldest first
   ;;   :updates          buffered session/update notifications, oldest first
   ;;   :update-handlers  [{:id :session :fn}]
   ;;   :request-handlers [{:id :method :fn}]
   ;;   :error-handlers   [{:id :fn}]
   ;;   :routed           count of messages handled, for acp/pump
+  ;;
+  ;; Responses, requests, and updates are separate queues on purpose: a waiter
+  ;; on one stream must not be disturbed by the others, and a request is
+  ;; delivered exactly once (to its handler and to one acp/wait-request call,
+  ;; whichever comes first, never twice).
 
   (define (empty-state)
     {:proc nil
@@ -113,6 +121,7 @@
      :next-handler-id 1
      :buffer ""
      :inbox (list)
+     :requests (list)
      :updates (list)
      :update-handlers (list)
      :request-handlers (list)
@@ -227,7 +236,7 @@
 
   ;; Dispatch one decoded JSON-RPC message:
   ;;   result or error  -> a response: buffered for the matching waiter
-  ;;   method + id      -> an agent request: buffered and fanned out
+  ;;   method + id      -> an agent request: fanned out, then buffered
   ;;   method           -> a notification: session/update is buffered too
   (define (route-line! client line)
     (let ((msg
@@ -254,26 +263,44 @@
       :inbox
       (keep-last (append (cell-get client :inbox) (list msg)) max-inbox)))
 
-  ;; Inbox entries that are agent requests (a method plus an id). Used by
-  ;; acp/prompt's :on-request, which sees each request before it is answered.
-  (define (pending-agent-requests client)
-    (filter (fn (m) (and (contains? m :method) (contains? m :id)))
-      (cell-get client :inbox)))
+  (define (push-request! client msg)
+    (cell-set! client
+      :requests
+      (keep-last (append (cell-get client :requests) (list msg)) max-inbox)))
+
+  ;; Remove and return the first queued item satisfying pred, or nil.
+  (define (take-matching! items pred)
+    (let loop ((before (list)) (remaining items))
+      (cond
+        ((null? remaining) (list nil items))
+        ((pred (first remaining))
+          (list (first remaining) (append before (rest remaining))))
+        (else (loop (append before (list (first remaining))) (rest remaining))))))
 
   ;; Remove and return the first inbox message satisfying pred, or nil.
   (define (take-inbox! client pred)
-    (let loop ((before (list)) (remaining (cell-get client :inbox)))
-      (cond
-        ((null? remaining) nil)
-        ((pred (first remaining))
-          (cell-set! client :inbox (append before (rest remaining)))
-          (first remaining))
-        (else (loop (append before (list (first remaining))) (rest remaining))))))
+    (let ((taken (take-matching! (cell-get client :inbox) pred)))
+      (when (not (nil? (first taken)))
+        (cell-set! client :inbox (nth taken 1)))
+      (first taken)))
 
-  ;; Fan an agent request out to the matching handlers. The request stays in
-  ;; the inbox, so acp/wait-request and acp/prompt can still observe it.
+  ;; Remove and return every queued agent request satisfying pred, in arrival
+  ;; order. Consuming is what makes a request one-shot.
+  (define (drain-requests! client pred)
+    (let loop ((kept (list))
+               (remaining (cell-get client :requests))
+               (taken (list)))
+      (cond
+        ((null? remaining) (cell-set! client :requests kept) (reverse taken))
+        ((pred (first remaining))
+          (loop kept (rest remaining) (cons (first remaining) taken)))
+        (else
+          (loop (append kept (list (first remaining))) (rest remaining) taken)))))
+
+  ;; Fan an agent request out to the matching handlers, then queue it for
+  ;; acp/wait-request and acp/prompt's :on-request.
   (define (route-request! client msg)
-    (push-inbox! client msg)
+    (push-request! client msg)
     (for-each
       (fn (handler)
         (when
@@ -282,21 +309,23 @@
           ((get handler :fn) msg)))
       (cell-get client :request-handlers)))
 
-  ;; session/update notifications are buffered for acp/updates / acp/prompt and
-  ;; fanned out to update handlers, optionally scoped to one session.
+  ;; Notifications are fanned out to the update handlers; session/update is
+  ;; additionally buffered for acp/updates / acp/prompt. Handlers scoped to a
+  ;; session see only session/update, since other notifications carry no
+  ;; sessionId.
   (define (route-notification! client msg)
     (when (= (:method msg) "session/update")
-      (let ((session-id (get-in msg [:params :sessionId])))
-        (cell-set! client
-          :updates
-          (keep-last (append (cell-get client :updates) (list msg)) max-updates))
-        (for-each
-          (fn (handler)
-            (when
-              (or (nil? (get handler :session))
-                (= (get handler :session) session-id))
-              ((get handler :fn) msg)))
-          (cell-get client :update-handlers))))
+      (cell-set! client
+        :updates
+        (keep-last (append (cell-get client :updates) (list msg)) max-updates)))
+    (let ((session-id (get-in msg [:params :sessionId])))
+      (for-each
+        (fn (handler)
+          (when
+            (or (nil? (get handler :session))
+              (= (get handler :session) session-id))
+            ((get handler :fn) msg)))
+        (cell-get client :update-handlers)))
     nil)
 
   ;; Stderr is diagnostic output. Forward each line to the error handlers as a
@@ -353,7 +382,7 @@
       id))
 
   (define (acp/on-update! client handler . opts-rest)
-    "Register a handler called with each session/update notification map while the client reads. Options map: :session-id to scope the handler to one session. Returns a handler id for acp/off-update!. Handlers run inside acp/pump, acp/prompt, and the acp/wait-* calls; do not read the agent's stdout from a handler."
+    "Register a handler called with each incoming notification while the client reads — the usual case is session/update, and progress-only notifications such as elicitation/complete arrive here too. Options map: :session-id to scope the handler to one session. Returns a handler id for acp/off-update!. Handlers run inside acp/pump, acp/prompt, and the acp/wait-* calls; do not read the agent's stdout from a handler."
     (let ((opts
             (if (null? opts-rest)
               {}
@@ -366,6 +395,18 @@
       :update-handlers
       (filter (fn (h) (not (= (get h :id) handler-id)))
         (cell-get client :update-handlers)))
+    nil)
+
+  (define (acp/on-request! client method handler)
+    "Register a handler called with each incoming agent request of the given method, or of any method when method is nil. Returns a handler id for acp/off-request!. The handler answers the request with acp/respond and its response constructors. Registering a method again replaces the earlier handler, so the client answers each request once. acp/connect! registers the built-in fs/read_text_file and fs/write_text_file handlers this way when those capabilities are on."
+    (register-request! client method handler))
+
+  (define (acp/off-request! client handler-id)
+    "Remove a handler registered with acp/on-request!, by its id."
+    (cell-set! client
+      :request-handlers
+      (filter (fn (h) (not (= (get h :id) handler-id)))
+        (cell-get client :request-handlers)))
     nil)
 
   ;; ---------------------------------------------------------------- waiting
@@ -513,20 +554,31 @@
                 (loop))))))))
 
   (define (acp/wait-request client method . opts-rest)
-    "Wait for an incoming agent request with the given method, or any request when method is nil, and return the request map. Options map: :timeout ms (default 30000). The request is consumed; answer it with acp/respond."
+    "Wait for an incoming agent request with the given method, or any request when method is nil, and return the request map. Options map: :timeout ms (default 30000). The request is consumed, so it is delivered to exactly one waiter; answer it with acp/respond."
     (let* ((opts
              (if (null? opts-rest)
                {}
                (must-map "acp/wait-request" (first opts-rest))))
            (timeout (get opts :timeout default-timeout))
            (deadline (+ (now-ms) timeout)))
-      (wait-for! client
-        (fn (m)
-          (and (contains? m :method)
-            (contains? m :id)
-            (or (nil? method) (= (:method m) method))))
-        deadline
-        (if (nil? method) "an agent request" (format "the ~a request" method)))))
+      (let loop ()
+        (let ((taken
+                (drain-requests! client
+                  (fn (m) (or (nil? method) (= (:method m) method))))))
+          (if (not (null? taken))
+            (first taken)
+            (if (>= (now-ms) deadline)
+              (error
+                (format
+                  "acp: timed out waiting for ~a — answer agent requests with acp/respond, or subscribe before the turn with :on-request or acp/on-update!"
+                  (if (nil? method)
+                    "an agent request"
+                    (format "the ~a request" method))))
+              (begin
+                (check-alive! client)
+                (pump-some! client)
+                (sleep default-poll-ms)
+                (loop))))))))
 
   ;; ---------------------------------------------------------------- traffic
 
@@ -549,7 +601,7 @@
   ;; ---------------------------------------------------------------- handshake
 
   (define (acp/connect! client . opts-rest)
-    "Start the agent, run the initialize handshake, and return {:protocol-version n :capabilities map :agent-info map :auth-methods list :result map}. Options map: :client-info {:name :title :version} (defaults to sema's identity), :capabilities {:read-text-file :write-text-file :terminal :form-elicitation :url-elicitation} (all default #f), :timeout ms. With :read-text-file or :write-text-file on, the matching fs/* request handler is registered and answers with the real filesystem."
+    "Start the agent, run the initialize handshake, and return {:protocol-version n :capabilities map :agent-info map :auth-methods list :result map}. Options map: :client-info {:name :title :version} (defaults to sema's identity), :capabilities {:read-text-file :write-text-file :terminal :form-elicitation :url-elicitation} (all default #f; capabilities that are off are omitted from the request, and agents must not ask for them), :timeout ms. With :read-text-file or :write-text-file on, the matching fs/* request handler is registered and answers with the real filesystem."
     (let* ((opts
              (if (null? opts-rest)
                {}
@@ -557,14 +609,18 @@
            (caps (get opts :capabilities {}))
            (read-fs (get caps :read-text-file))
            (write-fs (get caps :write-text-file))
+           (fs-caps
+             (foldl
+               (fn (acc pair)
+                 (if (nth pair 1) (assoc acc (first pair) #t) acc))
+               {}
+               (list (list :readTextFile (not (nil? read-fs)))
+                 (list :writeTextFile (not (nil? write-fs))))))
            (result
              (acp/request client
                "initialize"
                {:protocolVersion 1
-                :clientCapabilities (assoc {}
-                  :fs
-                    {:readTextFile (not (nil? read-fs))
-                     :writeTextFile (not (nil? write-fs))})
+                :clientCapabilities {:fs fs-caps}
                 :clientInfo (get opts
                   :client-info
                   {:name client-name
@@ -715,14 +771,14 @@
                     (format
                       "acp: prompt timed out after ~ams — the agent did not finish; call acp/cancel or acp/close!"
                       timeout))
-                  (let ((before (count (pending-agent-requests client))))
+                  (begin
                     (pump-some! client)
                     (when on-request
-                      ;; Fire only for requests that arrived in this pass, so a
-                      ;; handler that does not answer is not called repeatedly.
+                      ;; Every request that arrived in this pass, exactly once:
+                      ;; drain-requests! consumes them.
                       (for-each
                         on-request
-                        (drop before (pending-agent-requests client))))
+                        (drain-requests! client (fn (m) #t))))
                     (let ((new
                             (drop (+ start delivered)
                               (peek-updates client session))))
