@@ -75,3 +75,26 @@ mono (`sema/`).
   the implementation (imports are flat) — the docs should be corrected, and
   the selective-import example `(import "pkg" (a b))` errors with
   "import: expected a symbol".
+- **`get-in` does not index lists** — `(get-in {:a [{:id "x"}]} [:a 0 :id])` is
+  `nil`; use `(first (:a m))` for the first element. Found while testing
+  sema-acp's auth-method access.
+- **`proc/spawn`'s `:env` entries are applied on top of the inherited
+  environment** (`cmd.env(k, val)` without `env_clear()`), so a child keeps the
+  parent's environment and the map only overrides named entries. Worth stating
+  in the stdlib docs: the obvious reading of "environment entries for the child"
+  is either merge or replace, and this is merge.
+- **Guarded `proc/*` reads raise once the child is reaped**, so a pump should
+  skip its `catch` branch when the pipe has closed mid-read. Also relevant:
+  `proc/read-stdout` returns `""` when nothing new arrived, so pumping must not
+  re-route the leftover buffer on an empty read — it duplicates messages.
+- **`test/run!` exits before a following `(for-each ...)` runs**, so gated live
+  tests must either be appended to the same `test/run!` list or run first;
+  sema-acp calls `test/run!` for the offline suite and then runs the live list
+  only on success.
+- Five package suites fail on a clean `main` as of 2026-09-16, all pre-existing
+  and unrelated to sema-acp: `sema-test` (its sample intentionally-failing test,
+  plus `sema-test`'s meta-tests), `sema-cli` (`float-rejects-non-numeric`),
+  `sema-retry` (five int/float equality assertions: `(100 200)` vs
+  `(100.0 200.0)`), `sema-medley` (1), `sema-frida` (1), `sema-log` (1). The
+  mono's int/float unification likely changed `equal?` for these; worth a pass
+  before the next package release.

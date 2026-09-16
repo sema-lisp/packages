@@ -42,6 +42,7 @@ tools, media. All are thin REST clients over Sema's HTTP + JSON stdlib.
 | `sema-graphql` | Minimal generic GraphQL client (queries + mutations over HTTP) |
 | `sema-cdp` | Chrome DevTools Protocol client: launch, connect, send commands, wait for events |
 | `sema-browser` | Drive a real browser over CDP: navigate, click, fill, screenshot, agent-facing snapshots |
+| `sema-acp` | Agent Client Protocol client: spawn coding agents, open sessions, stream prompts |
 
 > Embeddings, reranking, and classification are **built into Sema** (`llm/embed`,
 > `llm/rerank`, `llm/classify` — Cohere/Jina/Voyage/OpenAI providers), so there's

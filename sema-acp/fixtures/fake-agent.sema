@@ -1,0 +1,279 @@
+;; fake-agent — a scripted ACP agent for sema-acp tests
+;;
+;; Reads newline-delimited JSON-RPC from stdin and answers like a real agent:
+;; initialize, session/new, session/prompt (with session/update notifications),
+;; session/cancel, permissions, and the session config methods. The prompt text
+;; selects behaviour, so tests can drive errors, hangs, and stray output:
+;;
+;;   __BAD_JSON__        print a line that is not JSON, then answer normally
+;;   __DIE__             exit without answering
+;;   __SLOW_MS_<n>__     answer after n extra milliseconds
+;;   __PERMISSION__      send session/request_permission first; text is the
+;;                       outcome: "allow", "deny", or "cancel"
+;;
+;; Set SEMA_ACP_FAKE_LOG to a file path to record each incoming method and
+;; whether stdin ever reached EOF (the client shutdown marker).
+
+(define log-path (env "SEMA_ACP_FAKE_LOG"))
+(define state {:next-id 1})
+
+;; Create the log file on startup so a missing log path distinguishes "the
+;; agent never ran" from "the agent ran and logged nothing".
+(when log-path
+  (file/write log-path ""))
+
+(define (log! line)
+  (when log-path
+    (file/append log-path (string-append line "\n"))))
+
+(define (write-out! text)
+  (println text)
+  (io/flush))
+
+(define (send-response! id result)
+  (write-out! (json/encode {:jsonrpc "2.0" :id id :result result})))
+
+(define (send-error! id code message)
+  (write-out!
+    (json/encode
+      {:jsonrpc "2.0"
+       :id id
+       :error {:code code :message message}})))
+
+(define (send-notification! method params)
+  (write-out! (json/encode {:jsonrpc "2.0" :method method :params params})))
+
+(define (send-update! session-id update)
+  (send-notification! "session/update"
+    {:sessionId session-id :update update}))
+
+(define (agent-request! method params)
+  (let ((id (format "fake-~a" (:next-id state))))
+    (set! state (assoc state :next-id (+ (:next-id state) 1)))
+    (write-out!
+      (json/encode {:jsonrpc "2.0" :id id :method method :params params}))
+    id))
+
+(define (prompt-text params)
+  (let ((first-block (first (get params :prompt))))
+    (if (map? first-block) (get first-block :text "") "")))
+
+(define (find-marker text marker)
+  (not (nil? (string/index-of text marker))))
+
+(define (slow-ms text)
+  (let ((at (string/index-of text "__SLOW_MS_")))
+    (if (nil? at)
+      0
+      (let* ((rest-text (substring text (+ at 10) (string-length text)))
+             (end (string/index-of rest-text "__"))
+             (digits (if (nil? end) rest-text (substring rest-text 0 end)))
+             (n (string->number digits)))
+        (if (nil? n) 0 n)))))
+
+(define (echo-chunks! session-id text)
+  ;; Two chunks, a thought, and a plan: enough for tests to check ordering.
+  (send-update! session-id
+    {:sessionUpdate "agent_thought_chunk"
+     :content {:type "text" :text "thinking"}})
+  (send-update! session-id
+    {:sessionUpdate "plan"
+     :entries (list
+       {:content "test the client"
+        :priority "high"
+        :status "pending"})})
+  (send-update! session-id
+    {:sessionUpdate "agent_message_chunk"
+     :content {:type "text" :text (format "echo: ~a" text)}}))
+
+(define (permission-outcome text)
+  (cond
+    ((find-marker text "cancel") "cancel")
+    ((find-marker text "deny") "deny")
+    (else "allow")))
+
+;; Ask for permission with two options, on a prompt whose text carries the
+;; outcome marker. Returns the option id the client selected, "cancelled", or
+;; "unanswered" when the client never replied.
+(define (ask-permission! session-id text)
+  (let* ((request-id
+           (agent-request! "session/request_permission"
+             {:sessionId session-id
+              :toolCall {:toolCallId "call-1" :title "Make a change"}
+              :options (list {:optionId "allow" :name "Allow" :kind "allow_once"}
+                {:optionId "deny" :name "Deny" :kind "reject_once"})})))
+    ;; Wait for the response on the same stdin line loop: read the next line
+    ;; and inspect it. Only a response can arrive here, so this is safe.
+    (let ((line (io/read-line)))
+      (if (nil? line)
+        "unanswered"
+        (let ((msg (json/decode line)))
+          (if (not (= (:id msg) request-id))
+            "unanswered"
+            (get-in msg [:result :outcome :optionId] "cancelled")))))))
+
+;; Send a permission request without waiting for the answer — used to test the
+;; client's wait-request path.
+(define (ask-permission-nonblocking! session-id)
+  (agent-request! "session/request_permission"
+    {:sessionId session-id
+     :toolCall {:toolCallId "call-2" :title "Non-blocking change"}
+     :options (list {:optionId "allow" :name "Allow" :kind "allow_once"})}))
+
+;; Ask the client to answer an fs request and return its result map, or
+;; {:error msg} when the client reports an error. Reads the next stdin line,
+;; which is the response to this request.
+(define (ask-client! method params)
+  (let* ((request-id (agent-request! method params))
+         (line (io/read-line)))
+    (if (nil? line)
+      {:error "client closed stdin"}
+      (let ((msg (json/decode line)))
+        (if (not (= (:id msg) request-id))
+          {:error "unexpected reply"}
+          (if (map? (:error msg))
+            {:error (get-in msg [:error :message])}
+            {:result (:result msg)}))))))
+
+(define (handle-prompt! id params)
+  (let* ((session-id (get params :sessionId))
+         (text (prompt-text params)))
+    (log! (format "prompt ~a" text))
+    (when (find-marker text "__BAD_JSON__")
+      (write-out! "this is not json"))
+    (when (find-marker text "__DIE__")
+      (io/flush)
+      (exit 3))
+    ;; Requests the agent sends to the client, answered via the client's
+    ;; registered handlers (fs/*) or its prompt :on-request callback.
+    (cond
+      ((find-marker text "__PUSH_READ__")
+        (let ((answer
+                (ask-client! "fs/read_text_file"
+                  {:sessionId session-id
+                   ;; Ask for one line only: the client must slice the file.
+                   :line 2
+                   :limit 1
+                   :path (format "~a/sema-acp-pushed.txt" (sys/temp-dir))})))
+          (send-update! session-id
+            {:sessionUpdate "agent_message_chunk"
+             :content {:type "text"
+              :text (if (contains? answer :error)
+                (format "read-error: ~a" (:error answer))
+                (format "read: ~a"
+                  (get-in answer [:result :content])))}})))
+      ((find-marker text "__PUSH_WRITE__")
+        (let ((answer
+                (ask-client! "fs/write_text_file"
+                  {:sessionId session-id
+                   :path (format "~a/sema-acp-pushed.txt" (sys/temp-dir))
+                   :content "pushed by the client"})))
+          (send-update! session-id
+            {:sessionUpdate "agent_message_chunk"
+             :content {:type "text"
+              :text (if (contains? answer :error)
+                (format "write-error: ~a" (:error answer))
+                "write-ok")}}))))
+    (echo-chunks! session-id text)
+    (when (find-marker text "__SLOW_MS_")
+      (sleep (slow-ms text)))
+    (cond
+      ((find-marker text "__PERMISSION_NONBLOCKING__")
+        (ask-permission-nonblocking! session-id))
+      ((find-marker text "__PERMISSION__")
+        (let ((outcome (permission-outcome text)))
+          (when (= outcome "cancel")
+            (cancel-outcome! session-id))
+          (ask-permission! session-id text)
+          (send-update! session-id
+            {:sessionUpdate "tool_call_update"
+             :toolCallId "call-1"
+             :status "completed"}))))
+    (send-response! id {:stopReason "end_turn"})))
+
+(define (cancel-outcome! session-id)
+  (send-notification! "session/cancel" {:sessionId session-id}))
+
+(define (fs-read-text-file! id params)
+  (let ((path (get params :path)))
+    (if (file/exists? path)
+      (send-response! id {:content (file/read path)})
+      (send-error! id -32602 (format "no such file: ~a" path)))))
+
+(define (handle-message! msg)
+  (let ((id (:id msg))
+        (method (:method msg))
+        (params (:params msg)))
+    (log! (format "method ~a" method))
+    (cond
+      ((= method "initialize")
+        (send-response! id
+          {:protocolVersion 1
+           :agentCapabilities {:loadSession #f
+            :promptCapabilities {:image #f
+             :audio #f
+             :embeddedContext #f}
+            :sessionCapabilities {:resume {}
+             :delete {}
+             :close {}}}
+           :agentInfo {:name "fake-agent"
+            :title "Fake Agent"
+            :version "1.0.0"}
+           :authMethods (list
+             {:id "fake-auth"
+              :name "Fake auth"})}))
+      ((= method "authenticate") (send-response! id {}))
+      ((= method "logout") (send-response! id {}))
+      ((= method "session/new")
+        (send-response! id
+          {:sessionId "sess-fake-1"
+           :configOptions (list
+             {:id "mode"
+              :name "Mode"
+              :type "select"
+              :currentValue "default"
+              :options (list {:value "default" :name "Default"}
+                {:value "plan" :name "Plan"})})}))
+      ((= method "session/load") (send-response! id nil))
+      ((= method "session/resume") (send-response! id {}))
+      ((= method "session/list")
+        (send-response! id
+          {:sessions (list
+             {:sessionId "sess-fake-1"
+              :cwd (get params :cwd)
+              :title "Fake session"
+              :updatedAt "2026-01-01T00:00:00Z"})}))
+      ((= method "session/delete") (send-response! id {}))
+      ((= method "session/prompt") (handle-prompt! id params))
+      ((= method "session/cancel")
+        (log! (format "cancel ~a" (get params :sessionId))))
+      ((= method "session/set_mode") (send-response! id {}))
+      ((= method "session/set_model") (send-response! id {}))
+      ((= method "session/set_config_option")
+        (send-response! id
+          {:configOptions (list
+             {:id (get params :configId)
+              :name "Mode"
+              :type "select"
+              :currentValue (get params :value)})}))
+      ((= method "fs/read_text_file") (fs-read-text-file! id params))
+      ((= method "fs/write_text_file")
+        (try
+          (file/write (get params :path) (get params :content))
+          (send-response! id nil)
+          (catch e
+            (send-error! id -32603 (get e :message)))))
+      ((= method "boom") (send-error! id -32603 "boom requested"))
+      (else (send-error! id -32601 (format "no such method: ~a" method))))))
+
+;; Main loop: one message per line, EOF ends the agent.
+(let loop ()
+  (let ((line (io/read-line)))
+    (if (nil? line)
+      (log! "eof")
+      (begin
+        (let ((msg (try (json/decode line) (catch e nil))))
+          (when (map? msg)
+            (handle-message! msg)))
+        (io/flush)
+        (loop)))))

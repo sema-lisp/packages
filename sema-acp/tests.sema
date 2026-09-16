@@ -1,0 +1,341 @@
+;; Tests for sema-acp — run with: sema tests.sema
+;;
+;; The fake-agent tests run a scripted ACP agent (fixtures/fake-agent.sema) as a
+;; real subprocess, so framing, routing, cancellation, and shutdown are all
+;; exercised without network access. A live test runs only when an agent is
+;; available: SEMA_ACP_AGENT, or gemini on PATH.
+
+(import "./package.sema")
+(import "sema-test")
+
+;; Shared client and its fake agent. Created by the first fake-agent test and
+;; closed by the last one; log-path records what the agent received, including
+;; the EOF that acp/close! causes.
+(define pub nil)
+(define log-path (format "~a/sema-acp-fake-~a.log" (sys/temp-dir) (time-ms)))
+(define fixture (format "~a/fixtures/fake-agent.sema" (sys/cwd)))
+;; proc/spawn replaces the environment when :env is given, so the fixture's
+;; shim only needs the log path (sema itself is spawned by absolute path).
+(define sandbox-env {"SEMA_ACP_FAKE_LOG" log-path})
+
+(define (new-fake-client)
+  (acp/client "sema"
+    {:args (list fixture)
+     :env sandbox-env
+     :on-stderr (fn (err) nil)}))
+
+(define (log-lines)
+  (if (file/exists? log-path) (string/lines (file/read log-path)) (list)))
+
+;; The agent writes its log asynchronously, so poll briefly before concluding a
+;; line never arrived.
+(define (log-contains? needle)
+  (let loop ((waited 0))
+    (cond
+      ((any (fn (line) (string/contains? line needle)) (log-lines)) #t)
+      ((>= waited 2000) #f)
+      (else (sleep 25) (loop (+ waited 25))))))
+
+;; ------------------------------------------------------------------ pure tests
+
+(define (error-object-shape)
+  (test/assert-equal {:code -32603 :message "boom"} (acp/error -32603 "boom"))
+  (test/assert-equal {:code -32602 :message "bad" :data {:path "/x"}}
+    (acp/error -32602 "bad" {:path "/x"})))
+
+(define (command-resolves)
+  ;; acp/command wraps sys/which: a found name gives a path, a missing one nil.
+  (test/assert-equal (sys/which "sema") (acp/command "sema"))
+  (test/assert-true (string/ends-with? (acp/command "sema") "sema"))
+  (test/assert-equal nil (acp/command "definitely-not-a-real-binary-xyz")))
+
+(define (client-rejects-bad-input)
+  (test/assert-throws (fn () (acp/client nil)))
+  (test/assert-throws (fn () (acp/client ""))))
+
+(define (permission-response-validates)
+  (test/assert-throws (fn () (acp/permission-response nil "x" {})))
+  (test/assert-throws
+    (fn ()
+      (acp/permission-response nil
+        "x"
+        {:option-id "allow" :cancelled #t}))))
+
+;; ------------------------------------------------------------- fake agent tests
+
+(define (handshake)
+  (set! pub (new-fake-client))
+  (let* ((connected
+           (acp/connect! pub
+             {:client-info {:name "test" :title "Test"}
+              :capabilities {:read-text-file #t
+               :write-text-file #t}}))
+         (auth (first (:auth-methods connected)))
+         (session-id (acp/new-session pub (sys/cwd))))
+    (test/assert-equal 1 (:protocol-version connected))
+    (test/assert-equal "fake-agent" (get-in connected [:agent-info :name]))
+    (test/assert-equal "fake-auth" (:id auth))
+    (test/assert-equal #f (get-in connected [:capabilities :loadSession]))
+    (test/assert-true (map? (:capabilities connected)))
+    (test/assert-equal "sess-fake-1" session-id)))
+
+(define (request-round-trip)
+  ;; logout answers with an empty result object, as the ACP schema specifies.
+  (test/assert-equal {} (acp/authenticate pub "fake-auth"))
+  (test/assert-equal {} (acp/logout pub))
+  (test/assert-equal {}
+    (acp/request pub
+      "session/set_mode"
+      {:sessionId "sess-fake-1" :modeId "plan"}))
+  ;; A JSON-RPC error surfaces the method, code, and agent message.
+  (test/assert-throws (fn () (acp/request pub "boom" {}))))
+
+(define (notification-request)
+  ;; The agent's stdin sees a session/cancel notification with no id.
+  (acp/cancel pub "sess-fake-1")
+  (test/assert-true (log-contains? "cancel sess-fake-1")))
+
+(define (prompt-collects-updates)
+  (acp/clear-updates! pub)
+  (let ((turn (acp/prompt pub "sess-fake-1" "hello")))
+    (test/assert-equal "end_turn" (:stop-reason turn))
+    (test/assert-equal 3 (count (:updates turn)))
+    (test/assert-equal "agent_thought_chunk"
+      (get-in (first (:updates turn)) [:params :update :sessionUpdate]))
+    (test/assert-equal "agent_message_chunk"
+      (get-in (last (:updates turn)) [:params :update :sessionUpdate]))
+    (test/assert-equal "echo: hello"
+      (get-in (last (:updates turn)) [:params :update :content :text]))
+    (test/assert-contains (acp/prompt-text pub "sess-fake-1" "again")
+      "echo: again")))
+
+(define (prompt-callbacks)
+  (acp/clear-updates! pub)
+  (let* ((seen (mutable-cell/new (list)))
+         (turn
+           (acp/prompt pub
+             "sess-fake-1"
+             "chunks"
+             {:on-update (fn (msg)
+                (mutable-cell/set! seen
+                  (append (mutable-cell/get seen)
+                    (list (get-in msg [:params :update :sessionUpdate])))))})))
+    (test/assert-equal 3 (count (mutable-cell/get seen)))
+    (test/assert-equal "agent_thought_chunk" (first (mutable-cell/get seen)))
+    (test/assert-equal 3 (count (:updates turn)))))
+
+(define (update-subscription)
+  (acp/clear-updates! pub)
+  (let* ((hits (mutable-cell/new 0))
+         (handler
+           (acp/on-update! pub
+             (fn (msg)
+               (mutable-cell/set! hits (+ (mutable-cell/get hits) 1))))))
+    (acp/prompt pub "sess-fake-1" "subscribed")
+    (test/assert-equal 3 (mutable-cell/get hits))
+    (acp/off-update! pub handler)
+    (acp/prompt pub "sess-fake-1" "unsubscribed")
+    (test/assert-equal 3 (mutable-cell/get hits))))
+
+(define (updates-buffer)
+  (acp/clear-updates! pub)
+  (acp/prompt pub "sess-fake-1" "buffered")
+  (test/assert-equal 3 (count (acp/updates pub)))
+  (test/assert-equal 3 (count (acp/updates pub {:clear #t})))
+  (test/assert-equal 0 (count (acp/updates pub))))
+
+(define (wait-update-returns-buffered)
+  (acp/clear-updates! pub)
+  (acp/prompt pub "sess-fake-1" "waiting")
+  (let ((msg (acp/wait-update pub {:session-id "sess-fake-1"})))
+    (test/assert-equal "session/update" (:method msg))
+    (test/assert-equal "agent_thought_chunk"
+      (get-in msg [:params :update :sessionUpdate]))))
+
+(define (agent-request-permission)
+  (let* ((answered (mutable-cell/new nil))
+         (turn
+           (acp/prompt pub
+             "sess-fake-1"
+             "__PERMISSION__ allow please"
+             {:on-request (fn (request)
+                (when (= (:method request) "session/request_permission")
+                  (mutable-cell/set! answered (:id request))
+                  (acp/permission-response pub request {:option-id "allow"})))})))
+    (test/assert-equal "end_turn" (:stop-reason turn))
+    (test/assert-true (not (nil? (mutable-cell/get answered))))
+    ;; The turn ends with the tool_call_update the agent sent after the answer.
+    (test/assert-equal "tool_call_update"
+      (get-in (last (:updates turn)) [:params :update :sessionUpdate]))))
+
+(define (cancel-permission-outcome)
+  (let ((turn
+          (acp/prompt pub
+            "sess-fake-1"
+            "__PERMISSION__ cancel it"
+            {:on-request (fn (request)
+               (acp/permission-response pub request {:cancelled #t}))})))
+    (test/assert-equal "end_turn" (:stop-reason turn))))
+
+(define (wait-request-path)
+  ;; A separate client proves acp/wait-request consumes an agent request after
+  ;; a turn that left one pending (the fixture's non-blocking permission).
+  (let ((client (new-fake-client)))
+    (let ((turn
+            (acp/prompt client "sess-fake-1" "__PERMISSION_NONBLOCKING__ hello")))
+      (test/assert-equal "end_turn" (:stop-reason turn)))
+    (let ((request (acp/wait-request client "session/request_permission")))
+      (test/assert-equal "session/request_permission" (:method request))
+      (test/assert-equal "call-2"
+        (get-in request [:params :toolCall :toolCallId]))
+      (acp/respond client
+        request
+        {:outcome {:outcome "selected" :optionId "allow"}}))
+    ;; The request is consumed: a second wait times out.
+    (test/assert-throws
+      (fn ()
+        (acp/wait-request client
+          "session/request_permission"
+          {:timeout 200})))
+    (acp/close! client)))
+
+(define (slow-prompt-times-out)
+  (test/assert-throws
+    (fn ()
+      (acp/prompt pub
+        "sess-fake-1"
+        "__SLOW_MS_1500__ later"
+        {:timeout 300}))))
+
+(define (bad-json-is-ignored)
+  (let ((turn (acp/prompt pub "sess-fake-1" "__BAD_JSON__ still works")))
+    (test/assert-equal "end_turn" (:stop-reason turn))
+    (test/assert-equal "echo: __BAD_JSON__ still works"
+      (get-in (last (:updates turn)) [:params :update :content :text]))))
+
+(define (update-texts turn)
+  (map (fn (msg) (get-in msg [:params :update :content :text]))
+    (:updates turn)))
+
+(define (fs-read-handler)
+  ;; The agent asks the client to read line 2 of a file; the handler registered
+  ;; by acp/connect! slices the file and answers with that one line.
+  (let ((path (format "~a/sema-acp-pushed.txt" (sys/temp-dir))))
+    (file/write path "line one\nline two\nline three\n")
+    (let* ((turn (acp/prompt pub "sess-fake-1" "__PUSH_READ__ please"))
+           (answer
+             (first
+               (filter
+                 (fn (t)
+                   (and (string? t)
+                     (string/starts-with? t "read:")))
+                 (update-texts turn)))))
+      (file/delete path)
+      (test/assert-equal "read: line two" answer))))
+
+(define (fs-write-handler)
+  ;; The agent asks the client to write a file; the write handler writes it and
+  ;; answers with success, and the agent reports what came back.
+  (let ((path (format "~a/sema-acp-pushed.txt" (sys/temp-dir))))
+    (let* ((turn (acp/prompt pub "sess-fake-1" "__PUSH_WRITE__ please"))
+           (answer
+             (first
+               (filter
+                 (fn (t)
+                   (and (string? t)
+                     (or (string/starts-with? t "write-ok")
+                       (string/starts-with? t "write-error"))))
+                 (update-texts turn)))))
+      (test/assert-equal "write-ok" answer)
+      (test/assert-equal "pushed by the client" (file/read path))
+      (file/delete path))))
+
+(define (session-methods)
+  (test/assert-equal
+    {:sessions (list
+       {:sessionId "sess-fake-1"
+        :cwd (sys/cwd)
+        :title "Fake session"
+        :updatedAt "2026-01-01T00:00:00Z"})}
+    (acp/list-sessions pub (sys/cwd)))
+  (test/assert-equal nil (acp/load-session pub "sess-fake-1" (sys/cwd)))
+  (test/assert-equal {} (acp/resume-session pub "sess-fake-1" (sys/cwd)))
+  (test/assert-equal {} (acp/delete-session pub "sess-fake-1"))
+  (test/assert-equal {} (acp/set-mode pub "sess-fake-1" "plan"))
+  (test/assert-equal {} (acp/set-model pub "sess-fake-1" "fast"))
+  ;; get-in does not index lists, so pull the first config option explicitly.
+  (let ((option
+          (first
+            (:configOptions
+              (acp/set-config-option pub "sess-fake-1" "mode" "plan")))))
+    (test/assert-equal "mode" (:id option))
+    (test/assert-equal "plan" (:currentValue option))))
+(define (agent-death-fails-fast)
+  (let ((client (new-fake-client)))
+    (test/assert-equal "end_turn"
+      (:stop-reason (acp/prompt client "sess-fake-1" "before death")))
+    (test/assert-throws
+      (fn ()
+        (acp/prompt client
+          "sess-fake-1"
+          "__DIE__ now"
+          {:timeout 5000})))))
+
+(define (close-stops-the-agent)
+  (acp/close! pub)
+  ;; close! sends EOF; the agent logs it when it exits its read loop.
+  (test/assert-true (log-contains? "eof"))
+  ;; The client is reusable after close!: the next call starts a fresh agent.
+  (test/assert-equal "end_turn"
+    (:stop-reason (acp/prompt pub "sess-fake-1" "after reopen")))
+  (acp/close! pub))
+
+;; -------------------------------------------------------------------- live test
+
+(define (live-agent-command)
+  (or (env "SEMA_ACP_AGENT")
+    (acp/command "gemini")))
+
+(define (live-initialize)
+  ;; Only the initialize handshake: it needs no credentials. The agent may
+  ;; answer with a different protocol version, so this asserts the shape.
+  (let* ((agent (acp/client (live-agent-command) {:args (list "--acp")}))
+         (connected (acp/connect! agent {:timeout 30000})))
+    (test/assert-true (number? (:protocol-version connected)))
+    (test/assert-true (map? (:capabilities connected)))
+    (acp/close! agent)))
+
+(define live-tests
+  (if (nil? (live-agent-command))
+    (begin
+      (println
+        "skipping live test (no ACP agent — set SEMA_ACP_AGENT or install gemini)")
+      (list))
+    (list live-initialize)))
+
+(test/run! (fn () (error-object-shape))
+  (fn () (command-resolves))
+  (fn () (client-rejects-bad-input))
+  (fn () (permission-response-validates))
+  (fn () (handshake))
+  (fn () (request-round-trip))
+  (fn () (notification-request))
+  (fn () (prompt-collects-updates))
+  (fn () (prompt-callbacks))
+  (fn () (update-subscription))
+  (fn () (updates-buffer))
+  (fn () (wait-update-returns-buffered))
+  (fn () (agent-request-permission))
+  (fn () (cancel-permission-outcome))
+  (fn () (slow-prompt-times-out))
+  (fn () (bad-json-is-ignored))
+  (fn () (fs-read-handler))
+  (fn () (fs-write-handler))
+  (fn () (session-methods))
+  (fn () (wait-request-path))
+  (fn () (agent-death-fails-fast))
+  (fn () (close-stops-the-agent)))
+
+(for-each
+  (fn (t) (t))
+  live-tests)
