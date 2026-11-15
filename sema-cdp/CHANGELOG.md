@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 — 2026-11-15
+
+### Fixed
+
+- README: the `sema-browser` link pointed at
+  `pkg.sema-lang.com/sema-browser`, which does not exist. It now points at
+  `pkg.sema-lang.com/packages/sema-browser`.
+
 ## 0.1.0 — 2026-08-25
 
 ### Added

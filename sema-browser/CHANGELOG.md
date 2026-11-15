@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 — 2026-11-15
+
+### Fixed
+
+- README: the `sema-cdp` link pointed at
+  `pkg.sema-lang.com/sema-cdp`, which does not exist. It now points at
+  `pkg.sema-lang.com/packages/sema-cdp`.
+
 ## 0.1.0 — 2026-08-25
 
 ### Added

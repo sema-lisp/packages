@@ -1,6 +1,6 @@
 [package]
 name = "sema-browser"
-version = "0.1.0"
+version = "0.1.1"
 description = "Drive a real browser over CDP: navigate, click, fill, wait, screenshot, and agent-facing page snapshots"
 entrypoint = "package.sema"
 license = "MIT"

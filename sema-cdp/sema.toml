@@ -1,6 +1,6 @@
 [package]
 name = "sema-cdp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Chrome DevTools Protocol client: launch, connect, send commands, wait for events"
 entrypoint = "package.sema"
 license = "MIT"

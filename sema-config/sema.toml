@@ -1,6 +1,6 @@
 [package]
 name = "sema-config"
-version = "0.1.0"
+version = "0.1.1"
 description = "Layered configuration: files, env vars, profiles, and reference expansion"
 entrypoint = "package.sema"
 license = "MIT"
