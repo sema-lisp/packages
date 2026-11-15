@@ -3,7 +3,7 @@
 Drive a real browser over CDP: navigate, click, fill, wait, screenshot, and
 agent-facing page snapshots.
 
-A Playwright-style layer over [`sema-cdp`](https://pkg.sema-lang.com/sema-cdp).
+A Playwright-style layer over [`sema-cdp`](https://pkg.sema-lang.com/packages/sema-cdp).
 Selector actions auto-wait until the element is visible and enabled, clicks and
 keystrokes are real input events dispatched through the browser (not JS
 `.click()`), and `page/snapshot` renders the accessibility tree as compact text

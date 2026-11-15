@@ -207,7 +207,7 @@ deploy shows the complete list at once. Returns `cfg` for chaining.
 
 ## Composing with sema-dotenv
 
-[`sema-dotenv`](https://github.com/sema-lisp/sema-dotenv) loads `.env` files
+[`sema-dotenv`](https://pkg.sema-lang.com/packages/sema-dotenv) loads `.env` files
 into the process environment; `config/load` reads that environment. Load the
 `.env` first and every `${VAR}`, `:%env`, and `config/env-overrides` source
 picks it up:

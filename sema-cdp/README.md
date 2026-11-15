@@ -4,7 +4,7 @@ Chrome DevTools Protocol client: launch, connect, send commands, wait for events
 
 This is the raw protocol layer. It knows nothing about selectors or clicking —
 for a high-level API (auto-waiting actions, screenshots, accessibility
-snapshots) use [`sema-browser`](https://pkg.sema-lang.com/sema-browser), which
+snapshots) use [`sema-browser`](https://pkg.sema-lang.com/packages/sema-browser), which
 is built on this package. Use `sema-cdp` directly when you need protocol
 domains the high-level layer doesn't wrap: network interception, tracing,
 emulation, coverage, or any of the [CDP domains](https://chromedevtools.github.io/devtools-protocol/).
